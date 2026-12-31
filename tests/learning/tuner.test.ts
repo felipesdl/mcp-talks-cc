@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildTuningProposal, MIN_SAMPLES } from '../../src/learning/tuner.ts';
+import { buildTuningProposal, hitMeanUtility, MIN_SAMPLES } from '../../src/learning/tuner.ts';
+import { buildProfile } from '../../src/learning/profile.ts';
+import { config } from '../../src/config.ts';
 import { suggestGate } from '../../src/learning/confidenceGate.ts';
 import { DEFAULT_TUNING } from '../../src/mcp/tuning.ts';
 import type {
@@ -153,36 +155,91 @@ describe('buildTuningProposal — gate de echo', () => {
   });
 });
 
+/** n queries; cada uma devolve um hit por linha de `hits`, com o credit dado. */
+function gradedMix(
+  n: number,
+  hits: Array<{ source: string; project: string; credit: number }>,
+): Array<{ entry: QueryLogEntry; grade: Grade }> {
+  return Array.from({ length: n }, (_, i) => {
+    const e = entry(i);
+    e.hits = hits.map((h, j) => ({
+      id: `h${i}-${j}`,
+      sessionId: `s${i}`,
+      source: h.source,
+      project: h.project,
+      vecScore: 0.89,
+      bm25Score: null,
+    }));
+    const g = grade(i, 0);
+    g.hitCredits = hits.map((h, j) => ({ id: `h${i}-${j}`, credit: h.credit }));
+    return { entry: e, grade: g };
+  });
+}
+
+/** Proposta com o profile montado do mesmo dado, como o self-tune faz. */
+function propose(graded: Array<{ entry: QueryLogEntry; grade: Grade }>) {
+  return buildTuningProposal(graded, buildProfile(graded, 30), DEFAULT_TUNING, echo());
+}
+
 describe('buildTuningProposal — com echo calibrado', () => {
-  it('fonte acima da média ganha boost > 1', () => {
-    const { candidate } = buildTuningProposal(
-      graded(MIN_SAMPLES, 1),
-      profile(0.6, 0.2),
-      DEFAULT_TUNING,
-      echo(),
+  const OTHER = '/p/api-core';
+
+  it('fonte e projeto acima da média por hit ganham boost > 1, abaixo perdem', () => {
+    const { candidate } = propose(
+      gradedMix(MIN_SAMPLES, [
+        { source: 'decision', project: PROJECT, credit: 0.8 },
+        { source: 'conversation', project: OTHER, credit: 0.1 },
+      ]),
     );
     assert.ok(candidate);
-    assert.ok(
-      candidate!.perSourceKind.conversation! > 1,
-      `esperado boost > 1, veio ${candidate!.perSourceKind.conversation}`,
-    );
+    assert.ok(candidate!.perSourceKind.decision! > 1, `decision veio ${candidate!.perSourceKind.decision}`);
+    assert.ok(candidate!.perSourceKind.conversation! < 1, `conversation veio ${candidate!.perSourceKind.conversation}`);
     assert.ok(candidate!.perProject[PROJECT]! > 1);
+    assert.ok(candidate!.perProject[OTHER]! < 1);
   });
 
-  it('credit zero COM echo calibrado é medição, não artefato: penaliza', () => {
+  it('credit igual em tudo não penaliza ninguém: a base é a média por hit, não por query', () => {
+    // A nota por query (0.5 no helper) é sempre maior que o credit médio por
+    // hit (0.2 aqui). Comparar bucket com ela dava penalidade em toda fonte.
+    const graded = gradedMix(MIN_SAMPLES, [
+      { source: 'decision', project: PROJECT, credit: 0.2 },
+      { source: 'conversation', project: OTHER, credit: 0.2 },
+    ]);
+    assert.ok(Math.abs(hitMeanUtility(graded) - 0.2) < 1e-9);
+    assert.ok(buildProfile(graded, 30).lastEval.meanUtility > 0.2);
+    const { candidate } = propose(graded);
+    assert.ok(candidate);
+    assert.deepEqual(candidate!.perSourceKind, { decision: 1, conversation: 1 });
+    assert.deepEqual(candidate!.perProject, { [PROJECT]: 1, [OTHER]: 1 });
+  });
+
+  it('credit zero numa fonte COM echo calibrado é medição, não artefato: penaliza', () => {
     // Contraponto do gate: zero observado com calibração pronta é sinal legítimo.
     // O gate existe pra distinguir isso de zero estrutural, não pra proibir queda.
-    const { candidate } = buildTuningProposal(
-      graded(MIN_SAMPLES, 0),
-      profile(0, 0.21),
-      DEFAULT_TUNING,
-      echo(),
+    const { candidate } = propose(
+      gradedMix(MIN_SAMPLES, [
+        { source: 'decision', project: PROJECT, credit: 0.6 },
+        { source: 'conversation', project: PROJECT, credit: 0 },
+      ]),
     );
     assert.ok(candidate);
     assert.ok(
       candidate!.perSourceKind.conversation! < 1,
       `esperado boost < 1, veio ${candidate!.perSourceKind.conversation}`,
     );
+  });
+
+  it('pasta de automação não entra no perProject', () => {
+    const BOT = `${config.automation.dirs[0] ?? '/bots'}/reviewer`;
+    const { candidate } = propose(
+      gradedMix(MIN_SAMPLES, [
+        { source: 'decision', project: PROJECT, credit: 0.8 },
+        { source: 'conversation', project: BOT, credit: 0 },
+      ]),
+    );
+    assert.ok(candidate);
+    assert.ok(PROJECT in candidate!.perProject);
+    if (config.automation.dirs.length > 0) assert.equal(BOT in candidate!.perProject, false);
   });
 });
 
