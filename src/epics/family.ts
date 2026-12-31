@@ -13,6 +13,9 @@ import type { Session } from 'neo4j-driver';
 
 export const LINK_OK = "coalesce(r.confidence, 'low') <> 'low'";
 
+/** Épico pedido sem k: cabe o épico grande medido (43 decisões) em ~2k tokens. */
+export const EPIC_DECISIONS_K = 40;
+
 export interface EpicInfo {
   key: string;
   title: string | null;
@@ -70,6 +73,25 @@ export async function epicSiblingSessions(s: Session, taskKeys: string[]): Promi
   return new Set((r.records[0]?.get('ids') as string[]) ?? []);
 }
 
+/**
+ * Corta as decisões do épico em k sem deixar uma filha dominar: cada task
+ * garante uma cota (as mais recentes dela), e o que sobra de vaga vai por
+ * recência. Devolve agrupado por task, a de decisão mais recente primeiro.
+ */
+export function pickEpicDecisions<T extends { via: string; timestamp: string | null }>(all: readonly T[], k: number): T[] {
+  const recent = (a: T, b: T): number => (b.timestamp ?? '').localeCompare(a.timestamp ?? '');
+  const groups = new Map<string, T[]>();
+  for (const d of [...all].sort(recent)) groups.set(d.via, [...(groups.get(d.via) ?? []), d]);
+  const quota = Math.max(1, Math.floor(k / Math.max(1, groups.size)));
+  const picked = new Set<T>();
+  for (const list of groups.values()) for (const d of list.slice(0, quota)) if (picked.size < k) picked.add(d);
+  for (const d of [...all].sort(recent)) {
+    if (picked.size >= k) break;
+    picked.add(d);
+  }
+  return [...groups.values()].flatMap((list) => list.filter((d) => picked.has(d)));
+}
+
 export interface FamilyDecision {
   id: string;
   kind: string;
@@ -77,8 +99,11 @@ export interface FamilyDecision {
   project: string | null;
   tasks: string[];
   timestamp: string | null;
-  /** 'task' = da própria task, 'irmã' = de outra filha do epic, 'epic' = do próprio epic. */
-  relation: 'task' | 'irmã' | 'epic';
+  /**
+   * 'task' = da própria task, 'irmã' = de outra filha do epic, 'epic' = do
+   * próprio epic, 'filha' = de uma filha quando a key pedida é o épico.
+   */
+  relation: 'task' | 'irmã' | 'epic' | 'filha';
   via: string;
 }
 
@@ -87,7 +112,35 @@ export interface FamilyDecision {
  * da família vem uma vez, com a relação mais próxima). Ordem: própria task,
  * depois as de OUTRO repo (é o que o caller não teria visto), depois recência.
  */
-export async function decisionsOfFamily(s: Session, taskKey: string, k: number): Promise<FamilyDecision[]> {
+export async function decisionsOfFamily(s: Session, taskKey: string, k?: number): Promise<FamilyDecision[]> {
+  // A key é um épico: a família são as filhas. familyOf só olha pra cima, então
+  // sem isto pedir as decisões do épico devolvia só o que estava no nó dele.
+  const kids = await s.run(
+    `MATCH (c:Task)-[r:PART_OF]->(:Task {key: $key}) WHERE ${LINK_OK} RETURN collect(DISTINCT c.key) AS keys`,
+    { key: taskKey },
+  );
+  const children = (kids.records[0]?.get('keys') as string[]) ?? [];
+  if (children.length > 0) {
+    const r = await s.run(
+      `UNWIND $members AS m
+       MATCH (d:Decision {status: 'active'})-[:ON_TASK]->(:Task {key: m.key})
+       RETURN d.id AS id, d.kind AS kind, d.text AS text, d.projectPath AS project, d.taskKeys AS tasks,
+              d.createdAt AS ts, m.relation AS relation, m.key AS via`,
+      { members: [{ key: taskKey, relation: 'task' }, ...children.map((key) => ({ key, relation: 'filha' }))] },
+    );
+    const seen = new Map<string, FamilyDecision>();
+    for (const rec of r.records) {
+      const id = rec.get('id') as string;
+      // decisão ligada ao épico e a uma filha fica com a filha, que diz mais
+      if (seen.has(id) && rec.get('relation') === 'task') continue;
+      seen.set(id, {
+        id, kind: rec.get('kind'), text: rec.get('text'), project: rec.get('project'),
+        tasks: rec.get('tasks') ?? [], timestamp: rec.get('ts'), relation: rec.get('relation'), via: rec.get('via'),
+      });
+    }
+    return pickEpicDecisions([...seen.values()], k ?? EPIC_DECISIONS_K);
+  }
+  k ??= 8;
   const fam = await familyOf(s, taskKey);
   const members = [
     { key: taskKey, relation: 'task' as const },
@@ -101,7 +154,7 @@ export async function decisionsOfFamily(s: Session, taskKey: string, k: number):
             d.createdAt AS ts, m.relation AS relation, m.key AS via`,
     { members },
   );
-  const order = { task: 0, 'irmã': 1, epic: 2 } as const;
+  const order = { task: 0, 'irmã': 1, filha: 1, epic: 2 } as const;
   const best = new Map<string, FamilyDecision>();
   for (const rec of r.records) {
     const d: FamilyDecision = {

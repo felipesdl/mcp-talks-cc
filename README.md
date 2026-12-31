@@ -160,8 +160,8 @@ proposta diferente volta a cobrar accept, e um accept posterior limpa o registro
 | `search_memory(query, k?, scope?, project?, since?, diversity?, detail?)` | Busca híbrida em todo corpus. Saída **brief** por default (1 linha por hit, ~400 tokens com k=8); `detail: 'full'` traz os snippets. No máx 1 hit por sessão (`diversity >= 0.9` tira o teto). `scope` aceita `conversation\|plan\|task_memory\|decision` |
 | `expand_hits(ids, neighbors?)` | Texto completo dos hits escolhidos (id curto de 12 chars basta). É o 2º estágio da saída brief e o sinal de uso mais limpo pro grader |
 | `get_session_transcript(sessionId, limit?)` | Transcript completo de uma sessão. Retorna `found: false` se sessionId não existe |
-| `find_decisions(query, taskId?, k?)` | Decisões/regras/gotchas destilados (nós `Decision`) + task memory. Com `taskId`: as da task **e as das tasks irmãs do mesmo epic** (metade das vagas, outro repo primeiro, marcadas `via irmã EDC-X`) |
-| `recall_task(taskKey)` | Índice estrutural da task, sem snippet (~300 tokens): repos e sessões, epic, irmãs por repo, contagem de decisões, planos e arquivos mais escritos. Primeiro passo quando aparece uma key |
+| `find_decisions(query, taskId?, k?)` | Decisões/regras/gotchas destilados (nós `Decision`) + task memory. Com `taskId`: as da task **e as das tasks irmãs do mesmo epic** (metade das vagas, outro repo primeiro, marcadas `via irmã EDC-X`) Com a key de um épico: as decisões de todas as filhas, agrupadas por task (40 por padrão, `k` até 60, com cota por filha) |
+| `recall_task(taskKey)` | Índice estrutural da task, sem snippet (~300 tokens): repos e sessões, epic, irmãs por repo, PRs, pasta, contagem de decisões, planos e arquivos mais escritos. Primeiro passo quando aparece uma key. **Com a key de um épico**: o épico inteiro numa chamada (1 linha por filha, agrupado por repo, com sessões, última atividade, PRs e decisões, mais as filhas que nunca passaram por sessão) |
 | `list_project_activity(project, since?)` | Estatísticas por projeto (Cypher puro, sem embed). Retorna `found: false` se project não existe |
 
 Prompts:

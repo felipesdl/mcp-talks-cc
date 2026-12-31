@@ -203,7 +203,8 @@ RETURN s.id, s.startedAt, s.gitBranch ORDER BY s.startedAt DESC
 MATCH (t:Task { key: 'ABC-123' })-[:PART_OF]->(e:Task) WHERE NOT coalesce(e.bucket, false)
 MATCH (e)<-[:PART_OF]-(sib:Task)<-[:ON_TASK]-(d:Decision { status: 'active' })
 RETURN sib.key, d.repo, d.kind, d.text
-(or just: find_decisions({ taskId: 'ABC-123' }) / recall_task({ taskKey: 'ABC-123' }))
+(or just: find_decisions({ taskId: 'ABC-123' }) / recall_task({ taskKey: 'ABC-123' }).
+ Both accept an EPIC key and then cover every child task in one call.)
 `;
 
 export function registerSchemaResource(server: McpServer): void {

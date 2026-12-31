@@ -6,6 +6,7 @@ import { resolveCallerSession } from '../callerSession.ts';
 import { toToolError } from '../../domain/errors.ts';
 import { taskKeyFromSlug } from '../../ingest/entities.ts';
 import { familyOf } from '../../epics/family.ts';
+import { epicView, formatEpicView, type EpicView } from '../../epics/epicView.ts';
 import { day, projectName, withStructured } from '../output.ts';
 
 /**
@@ -16,7 +17,7 @@ import { day, projectName, withStructured } from '../output.ts';
  */
 
 const inputSchema = {
-  taskKey: z.string().min(3).describe('Jira key, e.g. EDC-1234.'),
+  taskKey: z.string().min(3).describe('Jira key of a task or of an epic, e.g. EDC-1234.'),
 };
 
 interface TaskRecall {
@@ -31,6 +32,8 @@ interface TaskRecall {
   prs: Array<{ key: string; state: string; replaces: string[] }>;
   folder: string | null;
   aliases: string[];
+  /** Só quando a key é um épico com filhas: o mapa inteiro (ver epicView.ts). */
+  epicView?: EpicView;
 }
 
 export async function recallTask(raw: string): Promise<TaskRecall | null> {
@@ -104,7 +107,9 @@ export async function recallTask(raw: string): Promise<TaskRecall | null> {
       { key },
     );
     const fr = fq.records[0];
+    const view = await epicView(s, key);
     return {
+      ...(view ? { epicView: view } : {}),
       prs: prq.records.map((r) => ({
         key: r.get('key') as string,
         state: r.get('state') as string,
@@ -127,6 +132,14 @@ export async function recallTask(raw: string): Promise<TaskRecall | null> {
 }
 
 export function formatTaskRecall(r: TaskRecall): string {
+  // key de épico: o mapa das filhas, e embaixo o que está pendurado no próprio épico
+  if (r.epicView) {
+    const lines = [formatEpicView(r.epicView)];
+    if (r.repos.length) lines.push(`sessões no próprio épico: ${r.repos.map((x) => `${x.repo} ${x.sessions}s`).join(', ')}`);
+    if (r.folder) lines.push(`pasta: ${r.folder}${r.aliases.length ? ` (antes: ${r.aliases.join(', ')})` : ''}`);
+    if (r.plans.length) lines.push(`planos: ${r.plans.join(', ')}`);
+    return lines.join('\n');
+  }
   const lines: string[] = [];
   const repos = r.repos.map((x) => `${x.repo} ${x.sessions}s`).join(', ') || 'sem sessão';
   lines.push(`${r.task}: ${repos}, última ${day(r.lastSeenAt)}`);
@@ -136,7 +149,13 @@ export function formatTaskRecall(r: TaskRecall): string {
         `${r.epic.childRepos.length ? ` | filhas em ${r.epic.childRepos.join(', ')}` : ''}` +
         `${r.epic.relates.length ? ` | relacionados ${r.epic.relates.join(', ')}` : ''}`,
     );
-    if (r.siblings.length) lines.push(`irmãs: ${r.siblings.slice(0, 8).map((x) => `${x.key} (${x.repos.join('/') || '-'})`).join(', ')}`);
+    if (r.siblings.length) {
+      const more = r.siblings.length - 8;
+      lines.push(
+        `irmãs: ${r.siblings.slice(0, 8).map((x) => `${x.key} (${x.repos.join('/') || '-'})`).join(', ')}` +
+          (more > 0 ? ` (+${more}; recall_task({ taskKey: '${r.epic.key}' }) mostra o épico inteiro)` : ''),
+      );
+    }
   } else {
     lines.push('epic: não identificado na memória');
   }
@@ -162,7 +181,7 @@ export function registerRecallTaskTool(server: McpServer): void {
     'recall_task',
     {
       description:
-        'Structural index of a Jira task from memory, no snippets (~300 tokens): repos and sessions, parent epic with sibling tasks in other repos (front/back of the same feature), PRs (state, which closed PR each one replaces), the live task folder, decision counts, plans and most-written files. Use it first when a task key comes up, then drill in with find_decisions / search_memory.',
+        'Structural index of a Jira task from memory, no snippets (~300 tokens): repos and sessions, parent epic with sibling tasks in other repos (front/back of the same feature), PRs (state, which closed PR each one replaces), the live task folder, decision counts, plans and most-written files. Use it first when a task key comes up, then drill in with find_decisions / search_memory. Given an EPIC key it returns the whole epic in one call instead: every child task grouped by repo with sessions, last activity, PR states and decision count, plus the children never worked on. Working a whole epic: call it once with the epic key, not once per child.',
       inputSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },

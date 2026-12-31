@@ -6,7 +6,7 @@ import { resolveCallerSession } from '../callerSession.ts';
 import { toToolError } from '../../domain/errors.ts';
 import { day, fmtConf, projectName, shortId, withStructured } from '../output.ts';
 import { searchMemory } from './searchMemory.ts';
-import { decisionsOfFamily } from '../../epics/family.ts';
+import { decisionsOfFamily, EPIC_DECISIONS_K } from '../../epics/family.ts';
 import { taskKeyFromSlug } from '../../ingest/entities.ts';
 
 /**
@@ -24,9 +24,9 @@ const inputSchema = {
     .string()
     .optional()
     .describe(
-      'ABC-1234. When set, lists the distilled decisions of that task AND of its sibling tasks under the same epic (often in another repo: back rule that affects the front), plus the epic itself.',
+      'ABC-1234. When set, lists the distilled decisions of that task AND of its sibling tasks under the same epic (often in another repo: back rule that affects the front), plus the epic itself. With an EPIC key: the decisions of every child task, grouped by task.',
     ),
-  k: z.number().int().min(1).max(20).default(8).describe('Number of results (default 8).'),
+  k: z.number().int().min(1).max(60).optional().describe('Number of results (default 8; 40 when taskId is an epic).'),
 };
 
 export interface DecisionHit {
@@ -43,7 +43,7 @@ export interface DecisionHit {
   via?: string;
 }
 
-async function decisionsOfTask(taskId: string, k: number): Promise<DecisionHit[]> {
+async function decisionsOfTask(taskId: string, k: number | undefined): Promise<DecisionHit[]> {
   const key = taskKeyFromSlug(taskId) ?? taskId.toUpperCase();
   const fam = await withSession((s) => decisionsOfFamily(s, key, k));
   return fam.map((d) => ({
@@ -61,11 +61,11 @@ async function decisionsOfTask(taskId: string, k: number): Promise<DecisionHit[]
 }
 
 export async function findDecisions(args: { query: string; taskId?: string; k?: number }): Promise<DecisionHit[]> {
-  const k = args.k ?? 8;
   if (args.taskId) {
-    const own = await decisionsOfTask(args.taskId, k);
+    const own = await decisionsOfTask(args.taskId, args.k);
     if (own.length > 0) return own;
   }
+  const k = args.k ?? 8;
   const r = await searchMemory({
     query: args.taskId ? `${args.taskId} ${args.query}` : args.query,
     k,
@@ -84,6 +84,30 @@ export async function findDecisions(args: { query: string; taskId?: string; k?: 
   }));
 }
 
+const hitLine = (h: DecisionHit, i: number, via: boolean): string =>
+  `[${i + 1}] conf=${fmtConf(h.confidence)} id=${shortId(h.id)} ${h.kind} ${projectName(h.project)} ${day(h.timestamp)}` +
+  `${via && h.tasks.length ? ` ${h.tasks.join(',')}` : ''}${via && h.relation && h.relation !== 'task' ? ` via ${h.relation} ${h.via}` : ''}` +
+  ` | ${h.source === 'decision' ? h.text : h.text.slice(0, 200)}`;
+
+/**
+ * 1 linha por decisão. Pedido por épico (hits com relação 'filha') sai agrupado
+ * por task, com a key uma vez no cabeçalho em vez de repetida em cada linha.
+ */
+export function formatDecisionHits(hits: DecisionHit[]): string {
+  if (!hits.some((h) => h.relation === 'filha')) return hits.map((h, i) => hitLine(h, i, true)).join('\n');
+  const lines: string[] = [];
+  let group: string | null = null;
+  hits.forEach((h, i) => {
+    const g = h.relation === 'filha' ? (h.via ?? '-') : 'épico';
+    if (g !== group) {
+      group = g;
+      lines.push(`${g}:`);
+    }
+    lines.push(`  ${hitLine(h, i, false)}`);
+  });
+  return lines.join('\n');
+}
+
 export function registerFindDecisionsTool(server: McpServer): void {
   server.registerTool(
     'find_decisions',
@@ -98,15 +122,15 @@ export function registerFindDecisionsTool(server: McpServer): void {
         // adoção (workflowMetrics): só registra que foi chamada
         logToolUse('find_decisions', resolveCallerSession(), args.taskId ?? args.query ?? null, 0, 0);
         const hits = await findDecisions(args);
+        const cut = args.k ?? EPIC_DECISIONS_K;
         const text =
           hits.length === 0
             ? 'nenhuma decisão destilada encontrada.'
-            : hits
-                .map(
-                  (h, i) =>
-                    `[${i + 1}] conf=${fmtConf(h.confidence)} id=${shortId(h.id)} ${h.kind} ${projectName(h.project)} ${day(h.timestamp)}${h.tasks.length ? ` ${h.tasks.join(',')}` : ''}${h.relation && h.relation !== 'task' ? ` via ${h.relation} ${h.via}` : ''} | ${h.source === 'decision' ? h.text : h.text.slice(0, 200)}`,
-                )
-                .join('\n');
+            : formatDecisionHits(hits) +
+              // épico grande: avisa que cortou, senão o modelo toma a lista por completa
+              (hits.some((h) => h.relation === 'filha') && hits.length >= cut && cut < 60
+                ? `\n(limite de ${cut} atingido; k até 60 traz o resto)`
+                : '');
         return withStructured({ content: [{ type: 'text', text }] }, { hits });
       } catch (e) {
         const err = toToolError(e);
