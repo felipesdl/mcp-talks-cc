@@ -15,6 +15,49 @@ Sem o Claude: `npm run upgrade` e `npm run upgrade:claude-md -- --dry-run | --ap
 Convenção: **patch** (0.3.x) não tem passo de upgrade e não gera pergunta; o código vale no
 `git pull`. **Minor** (0.x.0) pode ter migração e dispara a pergunta de atualização.
 
+## 0.7.0 (2026-12-31)
+
+`npm run upgrade` aplica uma migração (liga à task as decisões de sessão sem task, sem LLM) e
+mostra o bloco novo do `CLAUDE.md` (snippet v7, com a regra do épico inteiro).
+
+**Custo, pra quem tem a distilação ligada:** conversa longa passa a ser lida inteira, um trecho
+por chamada. Os tetos por SessionStart não mudam (5 recentes + 3 de backlog), mas a fila cresce:
+sessão já destilada que passou do primeiro trecho ou cresceu depois, nos últimos 90 dias, volta
+pra ela. Numa instalação medida foram 176 chamadas de Haiku a mais até ficar em dia (68
+conversas, a maior com 33 trechos). `npm run distill -- --pending` mostra a sua fila;
+`MCP_TALKS_DISTILL_SEGMENTS=off` mantém o comportamento antigo.
+
+- **Épico inteiro numa chamada.** `recall_task({ taskKey })` com a key de um épico (ou story com
+  filhas) devolve o épico: filhas agrupadas por repo, com sessões, PRs, pasta e quantas decisões
+  cada uma tem, mais as filhas ainda sem trabalho. `find_decisions({ taskId })` com a key do
+  épico traz as decisões de todas as filhas, agrupadas por filha, com cota por filha pra uma só
+  não ocupar o resultado (`k` até 60). Antes era uma chamada por filha: num épico de 22 filhas,
+  a visão inteira sai em ~670 tokens. A linha de irmãs de uma filha aponta pro épico quando a
+  lista é cortada.
+- **Distilação por trecho.** Cada sessão era lida uma vez, e só os primeiros 24 mil caracteres.
+  Com conversa aberta por dias, menos da metade do texto de entrega chegava ao modelo. Agora o
+  cursor `Session.distilledUpTo` marca até onde foi lido: sessão maior volta pra fila e anda um
+  trecho por rodada, e sessão que cresce depois de destilada ganha trecho novo.
+  `MCP_TALKS_DISTILL_SEGMENTS=human|all|off` (padrão `human`: sessão de automação segue lida uma
+  vez) e `MCP_TALKS_DISTILL_SEGMENT_DAYS` (padrão 90) limitam a releitura. `--pending` conta a
+  fila sem chamar o modelo; `--segments=N` com `--session` anda N trechos de uma vez.
+- **Task por decisão.** Numa conversa que passa por várias tasks, o modelo diz de qual task é
+  cada item e só essa ganha o vínculo; antes toda decisão ia pra todas as tasks da sessão. A key
+  só vale se é da sessão ou aparece no trecho lido.
+- **Decisão de sessão sem task ganha a task.** Bot de review roda sem branch nem pasta de task,
+  então o que ele levantava não aparecia em `find_decisions` por task. Quando o modelo não
+  aponta a task, ela sai da evidência da conversa: a decisão cita uma key só; cita um PR só e a
+  conversa liga esse PR a uma task; a conversa inteira fala de uma task (em 2+ trechos) e de no
+  máximo um PR. Sem evidência única não liga: thread que revisa vários PRs não diz de qual é a
+  decisão. `Decision.taskBy` guarda a regra. `npm run fix:decision-tasks` faz o mesmo no que já
+  estava destilado (`--revert --apply` desfaz). Só a decisão ganha o vínculo; a sessão do bot
+  não entra como trabalho na task.
+- **Tuner comparava unidades diferentes.** A utility de cada fonte e projeto é por hit, mas a
+  base era a média por busca, que é sempre maior (a nota de uma busca vale pelo melhor hit).
+  Todo bucket ficava abaixo da média e a proposta semanal penalizava tudo, até o guard de bench
+  descartar. A base agora é a média por hit, da mesma conta dos buckets, e a proposta fica
+  relativa. Pasta de automação sai do `perProject`.
+
 ## 0.6.1 (2026-12-31)
 
 - **Regrade semanal só do que está sem echo.** `self-tune -- --regrade-from=window` refazia a

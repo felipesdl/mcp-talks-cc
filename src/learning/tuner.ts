@@ -1,3 +1,4 @@
+import { isAutomationPath } from '../ingest/actor.ts';
 import { confidenceFromVec } from '../mcp/scoreCalibration.ts';
 import { benchGate, pct, suggestGate } from './confidenceGate.ts';
 import { MIN_ECHO_SAMPLES, MIN_SCORE_SAMPLES, TUNING_BOUNDS, type EchoCalibration, type Grade, type Profile, type QueryLogEntry, type ScoreCalibration, type Tuning } from './types.ts';
@@ -31,6 +32,27 @@ export interface TuningProposal {
    *  insuficientes" genérico já mandou diagnóstico pro lado errado antes. */
   blockedBy?: string;
   rationale: string;
+}
+
+/**
+ * Utility média POR HIT (credit × confidence sobre todos os hits): a mesma
+ * conta de cada bucket de fonte e de projeto, então é com ela que um bucket se
+ * compara. A média por QUERY do profile (`lastEval.meanUtility`) é outra
+ * unidade: a nota de uma busca vale pelo melhor hit dela, e a maioria dos hits
+ * de uma busca boa tem credit 0. Comparado com ela todo bucket ficava abaixo da
+ * média e a proposta penalizava todas as fontes, toda semana.
+ */
+export function hitMeanUtility(searches: Array<{ entry: QueryLogEntry; grade: Grade }>): number {
+  let sum = 0;
+  let hits = 0;
+  for (const { entry, grade } of searches) {
+    const credits = new Map(grade.hitCredits.map((c) => [c.id, c.credit]));
+    for (const hit of entry.hits) {
+      sum += (credits.get(hit.id) ?? 0) * grade.confidence;
+      hits++;
+    }
+  }
+  return hits > 0 ? sum / hits : 0;
 }
 
 /**
@@ -169,11 +191,12 @@ export function buildTuningProposal(
     };
   }
 
-  const meanUtility = profile.lastEval.meanUtility;
+  // Base de comparação na MESMA unidade dos buckets (ver hitMeanUtility).
+  const meanUtility = hitMeanUtility(searches);
 
   // perSourceKind: boost proporcional ao desvio da média, com gate de amostra
   const perSourceKind: Record<string, number> = {};
-  lines.push('## perSourceKind');
+  lines.push('## perSourceKind', `média por hit: ${meanUtility.toFixed(2)} (base de comparação de fonte e projeto)`);
   for (const [source, { meanUtility: u, n: hits }] of Object.entries(profile.sourceKindUtility)) {
     if (hits < MIN_HITS_PER_BUCKET) {
       lines.push(`- ${source}: ${hits} hits graded (< ${MIN_HITS_PER_BUCKET}), sem proposta`);
@@ -191,7 +214,9 @@ export function buildTuningProposal(
   for (const { entry, grade } of searches) {
     const credits = new Map(grade.hitCredits.map((c) => [c.id, c.credit]));
     for (const hit of entry.hits) {
-      if (!hit.project) continue;
+      // pasta de automação não é projeto do user: a nota das buscas dele não
+      // ajusta o que os bots recebem das próprias conversas
+      if (!hit.project || isAutomationPath(hit.project)) continue;
       const p = projHits.get(hit.project) ?? { sum: 0, n: 0 };
       p.sum += (credits.get(hit.id) ?? 0) * grade.confidence;
       p.n++;
