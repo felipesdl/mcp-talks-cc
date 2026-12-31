@@ -19,6 +19,7 @@ import { benchNotWorse, readEvalCases, runRecallBench } from '../learning/recall
 import { mergedScoreCalibration } from '../learning/scoreSamples.ts';
 import { usageSection, usageStats } from '../learning/usage.ts';
 import { isAutomationPath, isAutomationPrompt } from '../ingest/actor.ts';
+import { selectGradable, type GradeMode } from '../learning/grading/select.ts';
 import { gradeSchema, MIN_ECHO_SAMPLES, MIN_SCORE_SAMPLES, type EchoCalibration, type Grade, type QueryLogEntry, type Tuning, type TuningRejection } from '../learning/types.ts';
 
 const SETTLE_MS = 45 * 60 * 1000; // espera sinais de follow-up + ingest do transcript
@@ -54,16 +55,17 @@ const { values: cliArgs } = parseArgs({
   options: { 'regrade-from': { type: 'string' } },
   allowPositionals: true,
 });
-// `window` = só a janela que o tuner lê (WINDOW_DAYS): é o que o hook roda 1x
-// por semana, porque grade gravada antes de a calibração do echo fechar fica
-// com echoCalibrated nulo pra sempre e o tuner para de propor.
+// `window` = na janela que o tuner lê (WINDOW_DAYS), só a grade sem echo
+// calibrado: é o que o hook roda 1x por semana. Grade gravada antes de a
+// calibração do echo fechar fica com echoCalibrated nulo pra sempre e o tuner
+// para de propor. Ver selectGradable.
 const regradeArg = cliArgs['regrade-from'];
-const regradeFrom =
-  regradeArg === 'all'
-    ? ''
+const mode: GradeMode =
+  regradeArg === undefined
+    ? { kind: 'new' }
     : regradeArg === 'window'
-      ? new Date(Date.now() - WINDOW_DAYS * 86_400_000).toISOString()
-      : (regradeArg ?? null);
+      ? { kind: 'stale', sinceTs: new Date(Date.now() - WINDOW_DAYS * 86_400_000).toISOString() }
+      : { kind: 'from', ts: regradeArg === 'all' ? '' : regradeArg };
 
 /** Mantém 1 grade por queryTs (a mais recente), senão regrade duplica amostra. */
 function dedupeGrades(grades: Grade[]): Grade[] {
@@ -110,11 +112,8 @@ async function main(): Promise<void> {
   try {
     const stored =
       (await readJson<GradeCheckpoint>(learningPaths.gradeCheckpoint)) ?? { lastGradedTs: '' };
-    const checkpoint: GradeCheckpoint =
-      regradeFrom !== null ? { lastGradedTs: regradeFrom } : stored;
-    if (regradeFrom !== null) {
-      console.log(`[self-tune] regrade a partir de "${regradeFrom || 'início'}"`);
-    }
+    if (mode.kind === 'from') console.log(`[self-tune] regrade a partir de "${mode.ts || 'início'}"`);
+    if (mode.kind === 'stale') console.log(`[self-tune] regrade do que está sem echo desde ${mode.sinceTs}`);
     const { entries } = await readQueryLog(0);
     const priorGrades = dedupeGrades(
       (await readJsonl<Grade>(learningPaths.grades)).filter(
@@ -125,13 +124,18 @@ async function main(): Promise<void> {
 
     // gradáveis: search_memory, fora da janela de settling, depois do checkpoint
     const settled = new Date(Date.now() - SETTLE_MS).toISOString();
-    const gradable = entries
-      .filter(
-        (e) =>
-          e.tool === 'search_memory' && e.ts > checkpoint.lastGradedTs && e.ts <= settled,
-      )
-      .sort((a, b) => a.ts.localeCompare(b.ts))
-      .slice(0, MAX_GRADES_PER_RUN);
+    const gradable = selectGradable({
+      entries,
+      priorGrades,
+      storedTs: stored.lastGradedTs,
+      settledTs: settled,
+      mode,
+      max: MAX_GRADES_PER_RUN,
+    });
+    // `from` recomeça o checkpoint no ponto pedido (a rodada seguinte continua
+    // dali); nos outros modos ele só anda pra frente, senão regradar uma busca
+    // antiga faria a próxima rodada regradar tudo depois dela.
+    let checkpointTs = mode.kind === 'from' ? mode.ts : stored.lastGradedTs;
 
     const newGrades: Grade[] = [];
     if (gradable.length > 0) {
@@ -144,10 +148,13 @@ async function main(): Promise<void> {
             newGrades.push(grade);
             await appendFile(learningPaths.grades, JSON.stringify(grade) + '\n');
             // checkpoint avança por entrada graded (crash-safe)
-            await writeAtomic(
-              learningPaths.gradeCheckpoint,
-              JSON.stringify({ lastGradedTs: entry.ts }, null, 2),
-            );
+            if (entry.ts > checkpointTs) {
+              checkpointTs = entry.ts;
+              await writeAtomic(
+                learningPaths.gradeCheckpoint,
+                JSON.stringify({ lastGradedTs: entry.ts }, null, 2),
+              );
+            }
           } catch (e) {
             console.error(`[self-tune] grade falhou em ${entry.ts}:`, e instanceof Error ? e.message : e);
           }
@@ -163,7 +170,7 @@ async function main(): Promise<void> {
     );
 
     // regrade deixa linhas velhas no jsonl; reescreve o arquivo já deduplicado
-    if (regradeFrom !== null && newGrades.length > 0) {
+    if (mode.kind !== 'new' && newGrades.length > 0) {
       await writeFile(
         learningPaths.grades,
         allGrades.map((g) => JSON.stringify(g)).join('\n') + '\n',
