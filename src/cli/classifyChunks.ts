@@ -12,8 +12,8 @@ import { scoreVector, type ValueModel } from '../classify/train.ts';
  * rebaixar é aplicado na busca, a partir de uma constante: assim recalibrar é
  * editar um número e reiniciar, em vez de varrer 52 mil chunks de novo.
  *
- * Não reembeda nada — lê o `c.embedding` que já está no grafo. Não apaga nada,
- * então as arestas SIMILAR_TO ficam intactas. Não escreve `c.text` nem
+ * Não reembeda nada — lê o `c.embedding` que já está no grafo. Não apaga
+ * nada. Não escreve `c.text` nem
  * `c.embedding`, então nem o índice fulltext nem o vetorial reindexam.
  */
 

@@ -54,6 +54,9 @@ export interface QueryLogEntry {
 export const queryLogEntrySchema = z.object({
   v: z.literal(1),
   ts: z.string(),
+  // find_similar_chunks e find_related_plans saíram na 0.6.0. Os nomes ficam
+  // no enum: sem eles as linhas antigas do log falham no parse e somem do
+  // histórico (readQueryLog descarta linha inválida).
   tool: z.enum([
     'search_memory',
     'get_session_transcript',

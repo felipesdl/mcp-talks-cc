@@ -61,9 +61,7 @@ LOG_DIR="${HOME}/.cache/mcp-talks-cc"
 LOG="${LOG_DIR}/ingest.log"
 HEALTH="${LOG_DIR}/health.json"
 LOCK_DIR="${LOG_DIR}/ingest.lock.d"
-SIMILAR_STAMP="${LOG_DIR}/last-similar.stamp"
 LOCK_STALE_SECS=3600      # lock mais velho que isso = processo morto
-SIMILAR_MIN_AGE_SECS=72000 # rebuild:similar no máx 1x/20h
 PRS_STAMP="${LOG_DIR}/last-prs.stamp"
 PRS_MIN_AGE_SECS=1800 # sync:prs no máx 1x/30min (gh + busca do GitHub)
 METRICS_STAMP="${LOG_DIR}/last-workflow-metrics.stamp"
@@ -350,7 +348,7 @@ OUT="$(mktemp "${TMPDIR:-/tmp}/mcp-talks-ingest.XXXXXX")" || OUT="${LOG_DIR}/ing
 npm run ingest -- --source=all > "$OUT" 2>&1
 code=$?
 cat "$OUT" >> "$LOG"
-# soma de `chunks: N` de todas as sources pra decidir se vale rebuild:similar
+# soma de `chunks: N` de todas as sources: os passos abaixo só rodam com chunk novo
 new_chunks="$(sed -nE 's/.*chunks:[[:space:]]*([0-9]+).*/\1/p' "$OUT" | awk '{s+=$1} END {print s+0}')"
 # arquivo que sumiu (vanished) é esperado; failed é erro de leitura que não
 # derrubou o run mas precisa aparecer no health em vez de sumir em silêncio.
@@ -454,19 +452,6 @@ if [ "$metrics_age" -gt "$METRICS_MIN_AGE_SECS" ]; then
   npm run metrics:workflow -- snapshot >> "$LOG" 2>&1
   log "metrics:workflow snapshot done (exit $?)"
   date '+%Y-%m-%dT%H:%M:%S%z' > "$METRICS_STAMP"
-fi
-
-# ── SIMILAR_TO: edges do find_similar_chunks só cobrem chunk já processado ───
-if [ "${new_chunks:-0}" -gt 0 ]; then
-  similar_age=$(( $(now_epoch) - $(mtime_of "$SIMILAR_STAMP") ))
-  if [ "$similar_age" -gt "$SIMILAR_MIN_AGE_SECS" ]; then
-    log "rebuild:similar start"
-    npm run rebuild:similar >> "$LOG" 2>&1
-    log "rebuild:similar done (exit $?)"
-    date '+%Y-%m-%dT%H:%M:%S%z' > "$SIMILAR_STAMP"
-  else
-    log "rebuild:similar pulado (rodou há ${similar_age}s)"
-  fi
 fi
 
 # ── Loop de aprendizado ─────────────────────────────────────────────────────

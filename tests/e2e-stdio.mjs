@@ -78,21 +78,7 @@ console.log(`\n=== MMR diversity ===`);
 console.log(`diversity=0.3 → ${lowSessions} unique sessions`);
 console.log(`diversity=0.95 → ${highSessions} unique sessions`);
 
-// 3. find_similar_chunks traversal
-if (hits1[0]?.id) {
-  const similar = await call('tools/call', {
-    name: 'find_similar_chunks',
-    arguments: { chunkId: hits1[0].id, k: 3 },
-  });
-  console.log(`\n=== find_similar_chunks (seed=${hits1[0].id.slice(0, 8)}) ===`);
-  for (const h of similar.result?.structuredContent?.hits ?? []) {
-    console.log(
-      `score=${h.score.toFixed(3)} source=${h.source} session=${h.sessionId?.slice(0, 8) ?? '-'}`,
-    );
-  }
-}
-
-// 4. memory://schema
+// 3. memory://schema
 const schema = await call('resources/read', { uri: 'memory://schema' });
 console.log(`\n=== schema doc (${schema.result?.contents?.[0]?.text?.length} chars) ===`);
 console.log(schema.result?.contents?.[0]?.text?.split('\n').slice(0, 5).join('\n'));

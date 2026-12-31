@@ -25,7 +25,7 @@ const inputSchema = {
     .array(z.string().min(8))
     .min(1)
     .max(10)
-    .describe('Chunk ids from search_memory / find_similar_chunks / memory pointers (the 12-char short id is enough).'),
+    .describe('Chunk ids from search_memory / memory pointers (the 12-char short id is enough).'),
   neighbors: z
     .boolean()
     .optional()

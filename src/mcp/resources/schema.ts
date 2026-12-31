@@ -69,8 +69,8 @@ const SCHEMA_DOC = `# mcp-talks-cc — Neo4j schema
           ordinal, sourceKind, projectPath,
           sessionId, timestamp }                       — embeddable unit
 - Plan { path, slug, createdAt }                       — ~/.claude/plans/*.md
-- Todo { ... } :Orphan                                — fonte dormente: ~/.claude/todos sumiu do disco;
-                                                        os 72 nós referenciam sessões inexistentes
+- Todo { id, content, status }                         — fonte dormente: o Claude Code não grava mais
+                                                        ~/.claude/todos. Sem arquivo lá, sem nó
 - Task { key, prefix, sessionCount,
          firstSeenAt, lastSeenAt }                    — EDC-1200 etc, da branch e do texto
   :Epic / :Story { title, bucket, childCount,
@@ -134,9 +134,6 @@ const SCHEMA_DOC = `# mcp-talks-cc — Neo4j schema
 - (Task:Epic)-[:RELATES {source}]->(Task)  — epic que continua/se relaciona com outro (V1/V2, antecessor)
 - (Decision)-[:HAS_CHUNK]->(Chunk), (Decision)-[:FROM_SESSION]->(Session)
 - (Decision)-[:ON_TASK]->(Task), (Decision)-[:ABOUT]->(File)
-- (Chunk)-[:SIMILAR_TO {score, computedAt}]->(Chunk)
-  precomputed cross-chunk semantic neighbors (top-3, threshold>=0.75)
-  use traversal via find_similar_chunks tool (no re-embed)
 
 ## Vector index
 chunks_embedding  ON  (c:Chunk) ON (c.embedding)
@@ -146,7 +143,7 @@ chunks_embedding  ON  (c:Chunk) ON (c.embedding)
 ## Fulltext index
 chunks_text  ON  (c:Chunk) ON EACH [c.text]
   Lucene-based BM25
-  used by hybrid scoring in search_memory / find_related_plans / find_decisions
+  used by hybrid scoring in search_memory / find_decisions
 
 ## Hybrid retrieval scoring
 BM25 only when the query has literal tokens (ABC-1234, path.ext, camelCase,
@@ -184,8 +181,8 @@ Output is brief by default; expand_hits(ids) returns full text.
 - Query tips: an abstract topic plus domain ("feature flag rollout laravel") recalls better
   than single words ("flag"); generic topics ("react") bring noise. Brief output + expand_hits
   costs a fraction of detail:'full'. diversity 0.3 = panorama across sessions, 0.9 = focus on
-  one topic (>= 0.9 also lifts the 1-hit-per-session cap). "More conversations like this hit":
-  find_similar_chunks({ chunkId }) instead of a new search.
+  one topic (>= 0.9 also lifts the 1-hit-per-session cap). Only plans:
+  search_memory({ scope: ['plan'] }).
 
 ## Retention
 Claude Code prunes transcripts after cleanupPeriodDays (90 by default). The graph is the only

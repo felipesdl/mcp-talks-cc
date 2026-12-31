@@ -28,9 +28,9 @@ import type { SessionEvent } from '../ingest/corrections.ts';
  * Constrói o grafo de entidades a partir do que já está indexado.
  *
  * Antes disto o Neo4j era um depósito de texto com índice vetorial: o único
- * vínculo de sentido era SIMILAR_TO, que diz "esses parágrafos se parecem" e
- * nunca "isto continua aquilo". Aqui entram Task e File, que é o que responde
- * continuidade e trabalho relacionado.
+ * vínculo de sentido era vizinhança de embedding, que diz "esses parágrafos se
+ * parecem" e nunca "isto continua aquilo". Aqui entram Task e File, que é o
+ * que responde continuidade e trabalho relacionado.
  *
  * Nenhum passo apaga nada. Todos são idempotentes (MERGE + SET de valor
  * absoluto, nunca incremento, que quebraria no segundo run).
