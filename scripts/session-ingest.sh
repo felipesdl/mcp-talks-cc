@@ -10,6 +10,30 @@ set -uo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# ── Desacopla da sessão que disparou ────────────────────────────────────────
+# O hook é async, mas continua filho da sessão: quando ela fecha, o Claude Code
+# manda SIGTERM pra árvore toda. Sessão curta (automação que abre, responde e
+# sai em segundos) matava o ingest no meio, várias vezes por dia. Aqui o script
+# se relança numa sessão de processo nova (setsid, via `detached` do node, que
+# o projeto já exige) e devolve o controle na hora.
+# `--wait` (ou MCP_TALKS_DETACH=0) roda em primeiro plano: é o modo de quem
+# quer esperar o fim e ler o exit code. Fail-open: sem node, roda como antes.
+WAIT=0
+for a in "$@"; do [ "$a" = "--wait" ] && WAIT=1; done
+if [ "$WAIT" -eq 0 ] && [ "${MCP_TALKS_DETACH:-1}" != "0" ] && [ -z "${_MCP_TALKS_DETACHED:-}" ] \
+  && command -v node >/dev/null 2>&1; then
+  export _MCP_TALKS_DETACHED=1
+  if node -e '
+    const { spawn } = require("node:child_process");
+    const child = spawn("bash", process.argv.slice(1), { detached: true, stdio: "ignore" });
+    child.on("error", () => process.exit(1));
+    if (!child.pid) process.exit(1);
+    child.unref();
+  ' "${BASH_SOURCE[0]}" "$@" 2>/dev/null; then
+    exit 0
+  fi
+fi
+
 # Prioridade baixa pra tudo que este hook roda (npm, node, onnx, claude -p herdam).
 # nice cede CPU pro que você está usando; ionice -c3 (Linux) ou taskpolicy -b
 # (macOS) fazem o mesmo com o disco. Re-exec único: o pid não muda, então o lock
@@ -300,7 +324,10 @@ acquire_lock() {
 LOCK_HELD=0
 if acquire_lock; then
   LOCK_HELD=1
-  trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+  # INT/TERM saem de verdade: com o rm sozinho no trap, o bash limpava o lock e
+  # SEGUIA pro passo seguinte (classify, entidades...) depois de mandado parar.
+  trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
+  trap 'exit 143' INT TERM
 elif [ -d "$LOCK_DIR" ]; then
   # NÃO grava health: quem tem o lock grava o status final logo depois. Gravar
   # lock-held aqui virava [ALERTA] falso no primer da sessão seguinte (abrir
@@ -326,8 +353,21 @@ new_chunks="$(sed -nE 's/.*chunks:[[:space:]]*([0-9]+).*/\1/p' "$OUT" | awk '{s+
 # arquivo que sumiu (vanished) é esperado; failed é erro de leitura que não
 # derrubou o run mas precisa aparecer no health em vez de sumir em silêncio.
 read_failed="$(sed -nE 's/.*[^[:alpha:]]failed:[[:space:]]*([0-9]+).*/\1/p' "$OUT" | awk '{s+=$1} END {print s+0}')"
+# Morto por sinal não é falha do ingest: o checkpoint foi salvo e o próximo run
+# retoma. 130/137/143 são INT/KILL/TERM; o texto cobre o caso em que o runtime
+# do onnx aborta (134) na saída depois de o handler já ter salvo.
+interrupted=0
+case "$code" in 130 | 137 | 143) interrupted=1 ;; esac
+grep -q 'recebido, salvando checkpoint' "$OUT" 2>/dev/null && interrupted=1
 rm -f "$OUT"
 log "done (exit $code, chunks novos: ${new_chunks}, leituras falhas: ${read_failed})"
+
+if [ "$interrupted" -eq 1 ]; then
+  # Health fica como estava: `failed` aqui virava [ALERTA] no primer e a sessão
+  # seguinte re-rodava o ingest à toa. Atraso de verdade aparece pelo lastOkEpoch.
+  log "interrompido por sinal (exit $code): health mantido, o próximo run retoma do checkpoint"
+  exit 0
+fi
 
 if [ "$code" -eq 0 ]; then
   if [ "$read_failed" -gt 0 ]; then
@@ -476,7 +516,8 @@ if [ $(( DO_DISTILL + DO_LINK )) -gt 0 ] && command -v claude >/dev/null 2>&1; t
     rm -rf "$DISTILL_LOCK" 2>/dev/null # distilação morta há 30min+
   fi
   if mkdir "$DISTILL_LOCK" 2>/dev/null; then
-    trap 'rm -rf "$DISTILL_LOCK" 2>/dev/null || true' EXIT INT TERM
+    trap 'rm -rf "$DISTILL_LOCK" 2>/dev/null || true' EXIT
+    trap 'exit 143' INT TERM
     # Antes do distill: chamada menor (~2k tokens, só trechos em volta de
     # "épico/parent"), e o vínculo é o que faz a regra cruzar repos.
     if [ "$DO_LINK" -eq 1 ]; then
