@@ -15,6 +15,14 @@ Sem o Claude: `npm run upgrade` e `npm run upgrade:claude-md -- --dry-run | --ap
 Convenção: **patch** (0.3.x) não tem passo de upgrade e não gera pergunta; o código vale no
 `git pull`. **Minor** (0.x.0) pode ter migração e dispara a pergunta de atualização.
 
+## 0.6.1 (2026-12-31)
+
+- **Regrade semanal só do que está sem echo.** `self-tune -- --regrade-from=window` refazia a
+  janela inteira, e no hook (prioridade baixa) isso levava ~18s por busca: 40 min pra 138
+  buscas, com o lock do ingest preso. Agora regrada só a grade sem echo calibrado, que é a que
+  precisa de conserto, e o checkpoint só anda pra frente. `--regrade-from=all` segue refazendo
+  tudo.
+
 ## 0.6.0 (2026-12-31)
 
 `npm run upgrade` aplica três migrações, uma vez por máquina: marca as sessões de automação,

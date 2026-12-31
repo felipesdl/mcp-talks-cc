@@ -67,7 +67,7 @@ PRS_MIN_AGE_SECS=1800 # sync:prs no máx 1x/30min (gh + busca do GitHub)
 METRICS_STAMP="${LOG_DIR}/last-workflow-metrics.stamp"
 METRICS_MIN_AGE_SECS=604800 # snapshot de métricas de fluxo 1x/semana
 LEARN_STAMP="${LOG_DIR}/last-learning-weekly.stamp"
-LEARN_MIN_AGE_SECS=604800 # regrade da janela + bench:recall 1x/semana
+LEARN_MIN_AGE_SECS=604800 # regrade do que está sem echo + bench:recall 1x/semana
 
 # Tudo que este hook roda é background: o localEmbedder limita as threads do
 # onnx a metade dos cores pra não travar a máquina a cada sessão aberta.
@@ -458,14 +458,16 @@ fi
 # Roda DEPOIS do ingest pra gradar queries da sessão anterior com o transcript
 # já no grafo. Tem lock próprio; nunca falha o hook.
 #
-# 1x por semana o self-tune regrada a janela inteira e o bench:recall refaz o
-# gate de citação. Sem isso os dois apodrecem calados: grade gravada antes de a
-# calibração do echo fechar fica sem echo pra sempre (e o tuner não propõe
-# nada), e o gate do bench vence em 14 dias e o primer cai na cota p75/p25. O
-# carimbo só anda se os dois saíram com 0, pra tentar de novo na próxima sessão.
+# 1x por semana o self-tune regrada o que ficou sem echo na janela e o
+# bench:recall refaz o gate de citação. Sem isso os dois apodrecem calados:
+# grade gravada antes de a calibração do echo fechar fica sem echo pra sempre
+# (e o tuner não propõe nada), e o gate do bench vence em 14 dias e o primer
+# cai na cota p75/p25. Só o que está sem echo: a janela inteira levava ~18s
+# por busca em prioridade baixa, com o lock do ingest preso. O carimbo só anda
+# se os dois saíram com 0, pra tentar de novo na próxima sessão.
 learn_age=$(( $(now_epoch) - $(mtime_of "$LEARN_STAMP") ))
 if [ "$learn_age" -gt "$LEARN_MIN_AGE_SECS" ]; then
-  log "self-tune start (regrade semanal da janela)"
+  log "self-tune start (regrade semanal do que está sem echo)"
   npm run self-tune -- --regrade-from=window >> "$LOG" 2>&1
   learn_rc=$?
   log "self-tune done (exit $learn_rc)"
