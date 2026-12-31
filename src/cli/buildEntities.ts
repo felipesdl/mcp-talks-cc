@@ -21,6 +21,7 @@ import {
   POSITION_PAIRING_CYPHER,
 } from '../ingest/toolSignals.ts';
 import { detectCorrections } from '../ingest/corrections.ts';
+import { config } from '../config.ts';
 import type { SessionEvent } from '../ingest/corrections.ts';
 
 /**
@@ -352,6 +353,31 @@ async function sessionKind(s: Session): Promise<void> {
   log(`  [session-kind] ${r.records[0]!.get('research')} de ${r.records[0]!.get('total')} sessões são pesquisa`);
 }
 
+/**
+ * Passo 9b: quem conduz a sessão (ver src/ingest/actor.ts). Automação = cwd
+ * numa pasta de automação OU primeiro prompt é o disparo do agendador. Mesma
+ * regra do `actorOf`, em Cypher pra rodar no acervo inteiro de uma vez.
+ */
+async function sessionActor(s: Session): Promise<void> {
+  if (!apply) {
+    log('  [session-actor] (dry-run)');
+    return;
+  }
+  const r = await s.run(
+    `MATCH (se:Session)
+     WITH se, any(d IN $dirs WHERE se.projectPath = d OR se.projectPath STARTS WITH d + '/') AS byPath
+     CALL (se) {
+       OPTIONAL MATCH (se)-[:HAS_MESSAGE]->(m:Message { role: 'user' })
+       WHERE coalesce(m.sidechain, false) = false AND size(coalesce(m.text, '')) > 0
+       WITH m ORDER BY m.timestamp LIMIT 1
+       RETURN coalesce(any(p IN $prefixes WHERE ltrim(m.text) STARTS WITH p), false) AS byPrompt
+     }
+     SET se.actor = CASE WHEN byPath OR byPrompt THEN 'automation' ELSE 'human' END
+     RETURN sum(CASE WHEN byPath OR byPrompt THEN 1 ELSE 0 END) AS automation, count(*) AS total`,
+    { dirs: [...config.automation.dirs], prefixes: [...config.automation.promptPrefixes] },
+  );
+  log(`  [session-actor] ${r.records[0]!.get('automation')} de ${r.records[0]!.get('total')} sessões são de automação`);
+}
 
 /**
  * Passo 10: sinais de tool nos dados que vieram antes do ingest capturar (ou de
@@ -525,6 +551,7 @@ await withSession(async (s) => {
   if (run('task-folders')) await taskFolders(s);
   if (run('aggregates') || run('task-folders')) await aggregates(s);
   if (run('session-kind')) await sessionKind(s);
+  if (run('session-actor')) await sessionActor(s);
   if (run('tool-signals')) await toolSignals(s);
   if (run('skills')) await skills(s);
   if (run('corrections')) await corrections(s);

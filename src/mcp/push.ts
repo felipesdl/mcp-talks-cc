@@ -8,6 +8,7 @@ import { learningPaths } from '../learning/paths.ts';
 import { logQuery } from '../learning/queryLog.ts';
 import { gistOf, isHarnessTurn, stripWrappers } from '../ingest/quality.ts';
 import { normalizeFilePath } from '../ingest/entities.ts';
+import { isAutomationPath, isAutomationPrompt } from '../ingest/actor.ts';
 import { crossRepoRuleForFile } from '../epics/family.ts';
 import { day, projectName, shortId } from './output.ts';
 import type { Profile } from '../learning/types.ts';
@@ -108,6 +109,10 @@ export async function pushForPrompt(args: {
   // Turno de usuário que não é a pessoa: retorno de subagente, task-notification,
   // mensagem de outra sessão, texto do harness. Não é assunto novo dela.
   if (isHarnessTurn(args.prompt)) return { context: null, reason: 'harness' };
+  // Sessão de automação: o "prompt" é o disparo do agendador ou o preâmbulo do
+  // orquestrador, não um assunto novo. Medido: 71% dos ponteiros de um mês
+  // foram pra automação, que expandiu 2. Sai antes da busca (sem custo, sem log).
+  if (isAutomationPrompt(args.prompt) || isAutomationPath(args.cwd)) return { context: null, reason: 'automation' };
   if (isTrivialPrompt(args.prompt)) return { context: null, reason: 'trivial' };
   const st = args.sessionId ? readState(args.sessionId) : null;
   if (st && st.count >= PUSH_MAX_PER_SESSION) return { context: null, reason: 'cap' };

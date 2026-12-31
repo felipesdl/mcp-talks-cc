@@ -23,15 +23,35 @@ export interface UsageStats {
   expands: number;
   /** undelivered: ponteiro que passou no gate mas não chegou no hook (prazo/curl desistiu). */
   pushes: { evaluated: number; fired: number; undelivered: number; expanded: number; expandRate: number | null };
+  /**
+   * O que ficou FORA da conta acima por ser de automação (src/ingest/actor.ts).
+   * Opcional: profile gravado antes deste campo segue válido.
+   */
+  automation?: { sessions: number | null; searches: number; pushesEvaluated: number; pushesFired: number };
 }
 
+export interface UsageOptions {
+  /** Entrada do log que é de sessão de automação. Sem isto, tudo conta como pessoa. */
+  isAutomation?: (e: QueryLogEntry) => boolean;
+  /** Sessões de automação na janela, só pra reportar. */
+  automationSessions?: number | null;
+}
+
+/**
+ * `sessionsInWindow` é o denominador da adoção e tem que ser de PESSOA: sessão
+ * de automação aberta de hora em hora derruba a taxa sem dizer nada sobre uso.
+ */
 export function usageStats(
   entries: QueryLogEntry[],
   windowStartIso: string,
   windowDays: number,
   sessionsInWindow: number | null,
+  opts: UsageOptions = {},
 ): UsageStats {
-  const win = entries.filter((e) => e.ts >= windowStartIso);
+  const inWindow = entries.filter((e) => e.ts >= windowStartIso);
+  const isAuto = opts.isAutomation ?? ((): boolean => false);
+  const auto = inWindow.filter(isAuto);
+  const win = inWindow.filter((e) => !isAuto(e));
   const searches = win.filter((e) => e.tool === 'search_memory');
   const expands = win.filter((e) => e.tool === 'expand_hits');
   const pushes = win.filter((e) => e.tool === 'push');
@@ -71,6 +91,16 @@ export function usageStats(
       expanded,
       expandRate: fired.length > 0 ? expanded / fired.length : null,
     },
+    ...(opts.isAutomation
+      ? {
+          automation: {
+            sessions: opts.automationSessions ?? null,
+            searches: auto.filter((e) => e.tool === 'search_memory').length,
+            pushesEvaluated: auto.filter((e) => e.tool === 'push').length,
+            pushesFired: auto.filter((e) => e.tool === 'push' && e.hits.length > 0).length,
+          },
+        }
+      : {}),
   };
 }
 
@@ -78,11 +108,17 @@ export function usageSection(u: UsageStats): string {
   const pct = (v: number | null): string => (v === null ? '-' : `${(v * 100).toFixed(0)}%`);
   return [
     '## uso',
-    `- adoção: ${pct(u.adoption)} das ${u.sessionsInWindow ?? '?'} sessões em ${u.windowDays}d (busca ou ponteiro expandido); meta >= 70%`,
+    `- adoção: ${pct(u.adoption)} das ${u.sessionsInWindow ?? '?'} sessões de pessoa em ${u.windowDays}d (busca ou ponteiro expandido); meta >= 70%`,
     `- buscas: ${u.searches} em ${u.sessionsWithSearch} sessões (${u.searchesPerActiveSession.toFixed(1)}/sessão ativa)`,
     `- expand_hits: ${u.expands} chamadas`,
     `- push: ${u.pushes.fired} ponteiros de ${u.pushes.evaluated} prompts avaliados, ${u.pushes.expanded} expandidos (${pct(u.pushes.expandRate)}); abaixo de 25% o gate está frouxo` +
       (u.pushes.undelivered > 0 ? `; ${u.pushes.undelivered} passaram no gate e não chegaram (prazo do hook)` : ''),
+    ...(u.automation
+      ? [
+          `- automação, fora da conta: ${u.automation.sessions ?? '?'} sessões, ${u.automation.searches} buscas, ` +
+            `${u.automation.pushesFired} ponteiros de ${u.automation.pushesEvaluated} prompts`,
+        ]
+      : []),
     '',
   ].join('\n');
 }

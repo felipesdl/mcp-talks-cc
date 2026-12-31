@@ -184,7 +184,13 @@ async function goldLabel(): Promise<void> {
 async function snapshot(): Promise<void> {
   const weeks: WeekRow[] = await withSession((s) => computeWeekly(s));
   const summary = summarize(weeks);
-  const entry = { v: 1, at: new Date().toISOString(), label: flag('label') ?? null, summary, weeks };
+  // Marco zero recalculado sobre a série de AGORA, na data em que foi tirado.
+  // O resumo gravado na época usa as definições da época: comparar com ele
+  // mistura régua (ex.: antes de separar automação de pessoa).
+  const prev = (await readFile(METRICS, 'utf8').catch(() => '')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as { at: string; label: string | null });
+  const zero = prev.find((l) => l.label === 'marco-zero') ?? null;
+  const baseline = zero ? summarize(weeks, new Date(zero.at)) : null;
+  const entry = { v: 1, at: new Date().toISOString(), label: flag('label') ?? null, summary, baseline, weeks };
   await mkdir(CACHE, { recursive: true });
   await appendFile(METRICS, JSON.stringify(entry) + '\n');
   console.log(JSON.stringify({ label: entry.label, summary }, null, 1));
@@ -199,8 +205,10 @@ async function report(): Promise<void> {
   const zero = lines.find((l: { label: string | null }) => l.label === 'marco-zero') ?? lines[0];
   const last = lines[lines.length - 1];
   console.log(`marco zero: ${zero.at.slice(0, 10)} | último: ${last.at.slice(0, 10)}`);
+  const base = last.baseline ?? zero.summary;
+  if (last.baseline) console.log('(marco zero recalculado com as definições do último snapshot)');
   for (const k of Object.keys(last.summary)) {
-    console.log(`  ${k.padEnd(34)} ${String(zero.summary[k] ?? '-').padStart(8)} -> ${String(last.summary[k] ?? '-').padStart(8)}`);
+    console.log(`  ${k.padEnd(34)} ${String(base[k] ?? '-').padStart(8)} -> ${String(last.summary[k] ?? '-').padStart(8)}`);
   }
 }
 

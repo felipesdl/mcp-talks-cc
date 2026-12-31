@@ -2,9 +2,13 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { config } from '../../src/config.ts';
 import { isHarnessTurn } from '../../src/ingest/quality.ts';
 import { pushForPrompt, type PushResult } from '../../src/mcp/push.ts';
 import { budgetFor, respond, withBudget } from '../../src/mcp/warmSocket.ts';
+
+// Pasta de automação vigente (default ~/.orca/bots; o .env pode trocar ou zerar).
+const AUTOMATION_DIR = config.automation.dirs[0];
 
 describe('push: turno que não é da pessoa', () => {
   const harness = [
@@ -26,6 +30,24 @@ describe('push: turno que não é da pessoa', () => {
       });
     });
   }
+
+  it('sessão de automação não recebe ponteiro: sai antes da busca', async () => {
+    // disparo do agendador, em qualquer pasta
+    assert.deepEqual(
+      await pushForPrompt({
+        prompt: '[Orca sent this automation run. No person sent a new message.]\n\nroda a checagem dos PRs',
+        sessionId: 's1',
+        cwd: '/home/dev/code/api-core',
+      }),
+      { context: null, reason: 'automation' },
+    );
+    // qualquer prompt com cwd numa pasta de automação (MCP_TALKS_AUTOMATION_DIRS)
+    if (!AUTOMATION_DIR) return;
+    assert.deepEqual(
+      await pushForPrompt({ prompt: 'como a gente resolveu o timeout do hook?', sessionId: 's1', cwd: `${AUTOMATION_DIR}/review-bot` }),
+      { context: null, reason: 'automation' },
+    );
+  });
 
   it('prompt da pessoa segue pra busca, mesmo abrindo com tag ou com wrapper em volta', () => {
     assert.equal(isHarnessTurn('como a gente resolveu o timeout do hook de push?'), false);

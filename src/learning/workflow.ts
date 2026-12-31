@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Session } from 'neo4j-driver';
 import { config } from '../config.ts';
+import { HUMAN_SESSION, isAutomationPath } from '../ingest/actor.ts';
 
 /**
  * Métricas de fluxo por semana (segunda a domingo), a partir do grafo e do
@@ -18,6 +19,8 @@ export interface WeekRow {
   taskSessions: number;
   rejections: number;
   errors: number;
+  /** Chamadas de tool (pedidos, não resultados). Denominador de erro e recusa. */
+  toolCalls: number;
   compactions: number;
   mergedTasks: number;
   sessionsOfMergedTasks: number;
@@ -40,6 +43,14 @@ const HARNESS = `coalesce(m.sidechain, false) = false AND NOT m.text STARTS WITH
   AND NOT m.text STARTS WITH '[Request interrupted' AND NOT m.text STARTS WITH 'Another Claude session'
   AND NOT m.text STARTS WITH 'Caveat:'`;
 
+/**
+ * Tudo aqui mede o trabalho da PESSOA. Sessão de automação fica de fora: num
+ * mês com bots rodando de hora em hora, os prompts deles triplicaram o
+ * denominador e a correção por 100 prompts "caiu" de 2,5 pra 1,2 sem que
+ * nada tivesse melhorado.
+ */
+const HUMAN = HUMAN_SESSION('se');
+
 async function byDay(s: Session, cypher: string, params: Record<string, unknown> = {}): Promise<Map<string, number>> {
   const r = await s.run(cypher, params);
   const out = new Map<string, number>();
@@ -55,31 +66,48 @@ async function byDay(s: Session, cypher: string, params: Record<string, unknown>
 export async function computeWeekly(s: Session): Promise<WeekRow[]> {
   const prompts = await byDay(
     s,
-    `MATCH (m:Message { role: 'user' }) WHERE size(m.text) > 2 AND ${HARNESS}
+    `MATCH (se:Session)-[:HAS_MESSAGE]->(m:Message { role: 'user' }) WHERE ${HUMAN} AND size(m.text) > 2 AND ${HARNESS}
      RETURN left(m.timestamp, 10) AS d, count(*) AS n`,
   );
-  const corrStrong = await byDay(s, `MATCH (m:Message { correction: 'strong' }) RETURN left(m.timestamp, 10) AS d, count(*) AS n`);
-  const corrWeak = await byDay(s, `MATCH (m:Message { correction: 'weak' }) RETURN left(m.timestamp, 10) AS d, count(*) AS n`);
-  const impl = await byDay(s, `MATCH (se:Session { kind: 'implementation' }) RETURN left(se.startedAt, 10) AS d, count(*) AS n`);
-  const taskSess = await byDay(s, `MATCH (se:Session) WHERE (se)-[:ON_TASK]->() RETURN left(se.startedAt, 10) AS d, count(*) AS n`);
+  const corrStrong = await byDay(
+    s,
+    `MATCH (se:Session)-[:HAS_MESSAGE]->(m:Message { correction: 'strong' }) WHERE ${HUMAN}
+     RETURN left(m.timestamp, 10) AS d, count(*) AS n`,
+  );
+  const corrWeak = await byDay(
+    s,
+    `MATCH (se:Session)-[:HAS_MESSAGE]->(m:Message { correction: 'weak' }) WHERE ${HUMAN}
+     RETURN left(m.timestamp, 10) AS d, count(*) AS n`,
+  );
+  const impl = await byDay(s, `MATCH (se:Session { kind: 'implementation' }) WHERE ${HUMAN} RETURN left(se.startedAt, 10) AS d, count(*) AS n`);
+  const taskSess = await byDay(s, `MATCH (se:Session) WHERE ${HUMAN} AND (se)-[:ON_TASK]->() RETURN left(se.startedAt, 10) AS d, count(*) AS n`);
   const rejections = await byDay(
     s,
-    `MATCH (tc:ToolCall { name: 'tool_result', errorKind: 'rejected' }) RETURN left(tc.timestamp, 10) AS d, count(*) AS n`,
+    `MATCH (se:Session)-[:HAS_MESSAGE]->(:Message)-[:INVOKED]->(tc:ToolCall { name: 'tool_result', errorKind: 'rejected' })
+     WHERE ${HUMAN} RETURN left(tc.timestamp, 10) AS d, count(*) AS n`,
   );
   const errors = await byDay(
     s,
-    `MATCH (tc:ToolCall { name: 'tool_result' }) WHERE tc.isError = true AND tc.errorKind <> 'rejected'
+    `MATCH (se:Session)-[:HAS_MESSAGE]->(:Message)-[:INVOKED]->(tc:ToolCall { name: 'tool_result' })
+     WHERE ${HUMAN} AND tc.isError = true AND tc.errorKind <> 'rejected'
+     RETURN left(tc.timestamp, 10) AS d, count(*) AS n`,
+  );
+  const toolCalls = await byDay(
+    s,
+    `MATCH (se:Session)-[:HAS_MESSAGE]->(:Message)-[:INVOKED]->(tc:ToolCall)
+     WHERE ${HUMAN} AND tc.name <> 'tool_result'
      RETURN left(tc.timestamp, 10) AS d, count(*) AS n`,
   );
   const compactions = await byDay(
     s,
-    `MATCH (m:Message { role: 'user' }) WHERE m.text STARTS WITH 'This session is being continued'
+    `MATCH (se:Session)-[:HAS_MESSAGE]->(m:Message { role: 'user' })
+     WHERE ${HUMAN} AND m.text STARTS WITH 'This session is being continued'
      RETURN left(m.timestamp, 10) AS d, count(*) AS n`,
   );
   // Task terminada na semana (último PR mergeado): quantas sessões custou.
   const merged = await s.run(`MATCH (t:Task)<-[:FOR_TASK]-(pr:PullRequest)
     WITH t, collect(pr.state) AS st, max(pr.mergedAt) AS m WHERE all(x IN st WHERE x = 'MERGED') AND m IS NOT NULL
-    OPTIONAL MATCH (t)<-[:ON_TASK]-(se:Session)
+    OPTIONAL MATCH (t)<-[:ON_TASK]-(se:Session) WHERE ${HUMAN}
     WITH t, m, count(DISTINCT se) AS n
     RETURN left(m, 10) AS d, n`);
   const mergedTasks = new Map<string, number>();
@@ -101,12 +129,15 @@ export async function computeWeekly(s: Session): Promise<WeekRow[]> {
   const myFlow = new Map<string, number>();
   const recall = new Map<string, number>();
   const adoptBySession = new Map<string, string>();
+  const auto = await s.run(`MATCH (se:Session { actor: 'automation' }) RETURN collect(se.id) AS ids`);
+  const automationIds = new Set((auto.records[0]?.get('ids') as string[]) ?? []);
   const raw = await readFile(join(config.paths.cacheDir, 'query-log.jsonl'), 'utf8').catch(() => '');
   for (const line of raw.split('\n')) {
     if (!line) continue;
     try {
-      const e = JSON.parse(line) as { ts?: string; tool?: string; sessionId?: string | null };
+      const e = JSON.parse(line) as { ts?: string; tool?: string; sessionId?: string | null; callerProject?: string | null };
       if (!e.ts || (e.tool !== 'my_flow' && e.tool !== 'recall_task')) continue;
+      if ((e.sessionId && automationIds.has(e.sessionId)) || isAutomationPath(e.callerProject)) continue;
       const w = weekOf(e.ts);
       const m = e.tool === 'my_flow' ? myFlow : recall;
       m.set(w, (m.get(w) ?? 0) + 1);
@@ -135,6 +166,7 @@ export async function computeWeekly(s: Session): Promise<WeekRow[]> {
     taskSessions: taskSess.get(week) ?? 0,
     rejections: rejections.get(week) ?? 0,
     errors: errors.get(week) ?? 0,
+    toolCalls: toolCalls.get(week) ?? 0,
     compactions: compactions.get(week) ?? 0,
     mergedTasks: mergedTasks.get(week) ?? 0,
     sessionsOfMergedTasks: sessOfMerged.get(week) ?? 0,
@@ -158,6 +190,10 @@ export function summarize(weeks: WeekRow[], now = new Date()): Record<string, nu
     correcoesFracasPor100Prompts: ratio(sum('corrWeak'), sum('prompts'), 100),
     recusasPorSessaoImpl: ratio(sum('rejections'), sum('implSessions')),
     errosPorSessaoImpl: ratio(sum('errors'), sum('implSessions')),
+    // Por sessão engana quando a sessão cresce: a mesma taxa de erro em sessão
+    // 4x mais longa aparece como 4x mais erro. Por chamada é comparável.
+    recusasPor100ToolCalls: ratio(sum('rejections'), sum('toolCalls'), 100),
+    errosPor100ToolCalls: ratio(sum('errors'), sum('toolCalls'), 100),
     sessoesPorTaskMergeada: ratio(sum('sessionsOfMergedTasks'), sum('mergedTasks')),
     compactacoesPor100Prompts: ratio(sum('compactions'), sum('prompts'), 100),
     usosMyFlow: sum('myFlowCalls'),

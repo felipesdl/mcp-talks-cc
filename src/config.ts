@@ -10,6 +10,16 @@ function env(name: string, fallback?: string): string {
 const HOME = homedir();
 const CODE_HOME = env('CODE_HOME', join(HOME, 'Documents/code'));
 
+/** `a, ~/b/ ,c` -> caminhos absolutos sem barra no fim. */
+function pathList(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .map((x) => (x === '~' || x.startsWith('~/') ? join(HOME, x.slice(1)) : x))
+    .map((x) => (x.length > 1 ? x.replace(/\/+$/, '') : x));
+}
+
 export const config = {
   neo4j: {
     uri: env('NEO4J_URI', 'bolt://localhost:7687'),
@@ -56,6 +66,21 @@ export const config = {
       .map((x) => x.trim())
       .filter(Boolean),
     maxBytes: 200_000,
+  },
+  /**
+   * Sessão de automação: aberta por agendador ou orquestrador, não por uma
+   * pessoa digitando. Entra no grafo e na busca como qualquer outra, mas fica
+   * fora das métricas de uso e de fluxo, que medem o trabalho da pessoa (ver
+   * src/ingest/actor.ts).
+   */
+  automation: {
+    /** Pastas cujo cwd marca a sessão como automação, separadas por vírgula. */
+    dirs: pathList(env('MCP_TALKS_AUTOMATION_DIRS', '~/.orca/bots')),
+    /** Começos de prompt que marcam o turno como disparo automático, separados por `|`. */
+    promptPrefixes: env('MCP_TALKS_AUTOMATION_PROMPTS', '[Orca sent this automation run')
+      .split('|')
+      .map((x) => x.trim())
+      .filter(Boolean),
   },
   taskFolders: {
     /** Pasta sem PR mergeado e sem mexer há N dias sai depois de ingerida. */

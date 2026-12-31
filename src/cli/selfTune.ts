@@ -18,6 +18,7 @@ import { getTuning, sanitizeTuning, setTuningOverride, tuningEquals } from '../m
 import { benchNotWorse, readEvalCases, runRecallBench } from '../learning/recallBench.ts';
 import { mergedScoreCalibration } from '../learning/scoreSamples.ts';
 import { usageSection, usageStats } from '../learning/usage.ts';
+import { isAutomationPath, isAutomationPrompt } from '../ingest/actor.ts';
 import { gradeSchema, MIN_ECHO_SAMPLES, MIN_SCORE_SAMPLES, type EchoCalibration, type Grade, type QueryLogEntry, type Tuning, type TuningRejection } from '../learning/types.ts';
 
 const SETTLE_MS = 45 * 60 * 1000; // espera sinais de follow-up + ingest do transcript
@@ -186,11 +187,30 @@ async function main(): Promise<void> {
       .map((g) => ({ grade: g, entry: entryByTs.get(g.queryTs) }))
       .filter((x): x is { grade: Grade; entry: QueryLogEntry } => x.entry !== undefined);
 
-    const sessionsInWindow = await withSession(async (s) => {
-      const r = await s.run('MATCH (se:Session) WHERE se.startedAt >= $w RETURN count(se) AS n', { w: windowStart });
-      return Number(r.records[0]?.get('n') ?? 0);
+    // Denominador da adoção: sessão de PESSOA, ativa na janela e com conversa
+    // (sessão aberta e fechada sem mensagem não teve onde buscar). A de
+    // automação sai da conta e é reportada à parte.
+    const sessionCounts = await withSession(async (s) => {
+      const r = await s.run(
+        `MATCH (se:Session) WHERE coalesce(se.endedAt, se.startedAt) >= $w
+         RETURN sum(CASE WHEN coalesce(se.actor, 'human') = 'human' AND se.messageCount > 2 THEN 1 ELSE 0 END) AS human,
+                [x IN collect(CASE WHEN se.actor = 'automation' THEN se.id END) WHERE x IS NOT NULL] AS automationIds`,
+        { w: windowStart },
+      );
+      const rec = r.records[0];
+      return { human: Number(rec?.get('human') ?? 0), automationIds: new Set((rec?.get('automationIds') as string[]) ?? []) };
     }).catch(() => null);
-    const usage = usageStats(entries, windowStart, WINDOW_DAYS, sessionsInWindow);
+    const automationIds = sessionCounts?.automationIds ?? new Set<string>();
+    // Pelo id (grafo) e pelo cwd/prompt (log): sessão recente demais pra ter
+    // sido ingerida ainda não tem `actor`, mas o caminho já diz o que ela é.
+    const isAutomation = (e: QueryLogEntry): boolean =>
+      (!!e.sessionId && automationIds.has(e.sessionId)) ||
+      isAutomationPath(e.callerProject) ||
+      (e.tool === 'push' && isAutomationPrompt(e.query));
+    const usage = usageStats(entries, windowStart, WINDOW_DAYS, sessionCounts?.human ?? null, {
+      isAutomation,
+      automationSessions: sessionCounts ? automationIds.size : null,
+    });
     const crossRules = await withSession(async (s) => {
       const r = await s.run(
         `MATCH (d:Decision { status: 'active', scope: 'cross' }) WHERE d.kind IN ['rule', 'gotcha']
@@ -214,10 +234,12 @@ async function main(): Promise<void> {
     }).catch(() => []);
     const workflow = await readFile(join(learningPaths.cacheDir, 'workflow-metrics.jsonl'), 'utf8')
       .then((raw) => {
-        const rows = raw.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { at: string; label: string | null; summary: Record<string, unknown> });
+        const rows = raw.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { at: string; label: string | null; summary: Record<string, unknown>; baseline?: Record<string, unknown> | null });
         const last = rows[rows.length - 1];
         const zero = rows.find((r) => r.label === 'marco-zero') ?? null;
-        return last ? { at: last.at, summary: last.summary, baseline: zero?.summary ?? null } : null;
+        // `baseline` do snapshot é o marco zero recalculado com as definições de
+        // hoje; snapshot antigo não tem, cai no resumo gravado na época.
+        return last ? { at: last.at, summary: last.summary, baseline: last.baseline ?? zero?.summary ?? null } : null;
       })
       .catch(() => null);
     const profile = { ...buildProfile(graded, WINDOW_DAYS, scoreCalibration), usage, crossRules, correctionRules, workflow };
