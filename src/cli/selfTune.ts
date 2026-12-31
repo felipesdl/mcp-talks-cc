@@ -54,8 +54,16 @@ const { values: cliArgs } = parseArgs({
   options: { 'regrade-from': { type: 'string' } },
   allowPositionals: true,
 });
+// `window` = só a janela que o tuner lê (WINDOW_DAYS): é o que o hook roda 1x
+// por semana, porque grade gravada antes de a calibração do echo fechar fica
+// com echoCalibrated nulo pra sempre e o tuner para de propor.
+const regradeArg = cliArgs['regrade-from'];
 const regradeFrom =
-  cliArgs['regrade-from'] === 'all' ? '' : (cliArgs['regrade-from'] ?? null);
+  regradeArg === 'all'
+    ? ''
+    : regradeArg === 'window'
+      ? new Date(Date.now() - WINDOW_DAYS * 86_400_000).toISOString()
+      : (regradeArg ?? null);
 
 /** Mantém 1 grade por queryTs (a mais recente), senão regrade duplica amostra. */
 function dedupeGrades(grades: Grade[]): Grade[] {

@@ -68,6 +68,8 @@ PRS_STAMP="${LOG_DIR}/last-prs.stamp"
 PRS_MIN_AGE_SECS=1800 # sync:prs no máx 1x/30min (gh + busca do GitHub)
 METRICS_STAMP="${LOG_DIR}/last-workflow-metrics.stamp"
 METRICS_MIN_AGE_SECS=604800 # snapshot de métricas de fluxo 1x/semana
+LEARN_STAMP="${LOG_DIR}/last-learning-weekly.stamp"
+LEARN_MIN_AGE_SECS=604800 # regrade da janela + bench:recall 1x/semana
 
 # Tudo que este hook roda é background: o localEmbedder limita as threads do
 # onnx a metade dos cores pra não travar a máquina a cada sessão aberta.
@@ -470,9 +472,32 @@ fi
 # ── Loop de aprendizado ─────────────────────────────────────────────────────
 # Roda DEPOIS do ingest pra gradar queries da sessão anterior com o transcript
 # já no grafo. Tem lock próprio; nunca falha o hook.
-log "self-tune start"
-npm run self-tune >> "$LOG" 2>&1
-log "self-tune done (exit $?)"
+#
+# 1x por semana o self-tune regrada a janela inteira e o bench:recall refaz o
+# gate de citação. Sem isso os dois apodrecem calados: grade gravada antes de a
+# calibração do echo fechar fica sem echo pra sempre (e o tuner não propõe
+# nada), e o gate do bench vence em 14 dias e o primer cai na cota p75/p25. O
+# carimbo só anda se os dois saíram com 0, pra tentar de novo na próxima sessão.
+learn_age=$(( $(now_epoch) - $(mtime_of "$LEARN_STAMP") ))
+if [ "$learn_age" -gt "$LEARN_MIN_AGE_SECS" ]; then
+  log "self-tune start (regrade semanal da janela)"
+  npm run self-tune -- --regrade-from=window >> "$LOG" 2>&1
+  learn_rc=$?
+  log "self-tune done (exit $learn_rc)"
+  # sem gabarito (instalação nova) não há o que medir: segue pela cota
+  if [ -s "${LOG_DIR}/recall-eval.jsonl" ]; then
+    log "bench:recall start (semanal)"
+    npm run bench:recall -- --label=weekly >> "$LOG" 2>&1
+    bench_rc=$?
+    log "bench:recall done (exit $bench_rc)"
+    [ "$bench_rc" -ne 0 ] && learn_rc=$bench_rc
+  fi
+  [ "$learn_rc" -eq 0 ] && date '+%Y-%m-%dT%H:%M:%S%z' > "$LEARN_STAMP"
+else
+  log "self-tune start"
+  npm run self-tune >> "$LOG" 2>&1
+  log "self-tune done (exit $?)"
+fi
 
 # ── Distilação: sessões fechadas viram nós Decision (src/distill/) ─────────
 # Depois do self-tune de propósito: cada sessão custa ~15-30s de claude -p, e

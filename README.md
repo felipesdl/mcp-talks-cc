@@ -101,7 +101,7 @@ O wrapper:
 - escreve `~/.cache/mcp-talks-cc/health.json` (`ok` / `docker-down` / `neo4j-down` / `failed`), que é o que o `session-primer.sh` lê pra injetar `[ALERTA mcp-talks-cc]` quando a memória está atrasada. Run que pula por lock de outro ingest não grava nada (o dono do lock grava). Como o health é do run anterior, o primer confere a porta Bolt e o lock na hora: com o Neo4j de pé ou ingest rodando, não alerta. Quando alerta, o Claude roda o próprio hook em background em vez de pedir pro user;
 - classificação de valor: chunk novo ganha `valueScore` (entrega x narração). Sem `value-model.json` (máquina nova, cache limpo) treina antes (`train:value --strict`, ~20s; não grava modelo que não separa);
 - com chunk novo: `build:entities` (Task, File, planos), `link:epics --no-llm` (vínculo task -> epic sem custo) e `rebuild:similar` (no máx 1x/20h);
-- `self-tune` (grada as buscas da sessão anterior, recalibra `confidence` e o gate);
+- `self-tune` (grada as buscas da sessão anterior, recalibra `confidence` e o gate). 1x por semana regrada a janela de 30 dias (`--regrade-from=window`) e roda o `bench:recall`, que refaz o gate de citação a partir do gabarito;
 - com `MCP_TALKS_EPIC_LLM=1`: `link:epics` com Haiku (5 sessões por run); com `MCP_TALKS_DISTILL=1`: a distilação (ver [Distilação](#distilação)). Os dois soltam o lock do ingest antes;
 - append com timestamp em `~/.cache/mcp-talks-cc/ingest.log`.
 
