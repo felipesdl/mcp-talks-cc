@@ -15,6 +15,49 @@ Sem o Claude: `npm run upgrade` e `npm run upgrade:claude-md -- --dry-run | --ap
 Convenção: **patch** (0.3.x) não tem passo de upgrade e não gera pergunta; o código vale no
 `git pull`. **Minor** (0.x.0) pode ter migração e dispara a pergunta de atualização.
 
+## 0.6.0 (2026-12-31)
+
+`npm run upgrade` aplica três migrações, uma vez por máquina: marca as sessões de automação,
+leva as decisões de sessão sem repo pro repo certo e remove do grafo o que saiu de uso.
+
+- **Pessoa x automação (`Session.actor`).** Sessão de agente agendado (pasta em
+  `MCP_TALKS_AUTOMATION_DIRS`, default `~/.orca/bots`, ou primeiro prompt com um dos prefixos de
+  `MCP_TALKS_AUTOMATION_PROMPTS`) é marcada `automation`. Ela sai da adoção, da série do
+  `metrics:workflow`, do `my_flow`, dos projetos quentes do perfil e do push. Medido numa
+  instalação com agentes rodando o dia todo: a adoção reportada era 5% porque 9 em cada 10
+  sessões do denominador eram de agente; só com sessão de pessoa deu 64%. O push mandava 71%
+  dos ponteiros pra automação, que quase nunca expande. `metrics:workflow` ganha recusas e
+  erros por 100 tool calls (por sessão sobe sozinho quando a sessão fica mais longa), e o marco
+  zero é recalculado com a definição vigente a cada snapshot.
+- **Ingest que não morre com a sessão.** O hook do SessionStart se destaca do processo que o
+  disparou: fechar a sessão no meio matava o ingest com o checkpoint pela metade, e a rodada
+  seguinte relia tudo. `checkpoint.json` agora é gravado em arquivo temporário e renomeado;
+  checkpoint ilegível avisa no log em vez de virar reprocessamento calado. TERM e INT param o
+  hook de verdade (antes ele limpava o lock e seguia pros passos seguintes), e rodada
+  interrompida por sinal não marca `health.json` como `failed`. `MCP_TALKS_DETACH=0` volta ao
+  comportamento antigo; `session-ingest.sh --wait` roda em primeiro plano.
+- **Decisão destilada vai pro repo a que se aplica.** Sessão que não roda num repo (pasta de
+  automação, raiz do workspace) fala de vários, e toda decisão herdava o cwd. Agora o repo de
+  cada item sai da evidência do próprio item: o que o modelo declarou (o prompt lista os repos
+  conhecidos), os arquivos citados, o nome do repo no texto. `Decision.repoBy` diz qual regra
+  valeu e `originProject` guarda a origem. `npm run fix:decision-repos` faz o mesmo no que já
+  estava destilado, sem LLM (`--revert --apply` desfaz).
+- **Push: de onde vem a latência.** Cada busca grava no query-log as fases em ms (`phases`:
+  carga do modelo, embed, recall, rank, expand). `npm run report:push-latency` separa estouro
+  por modelo frio de estouro da busca; `--bench=N` refaz agora os N prompts reais mais recentes.
+  Medido: com o modelo quente a busca do push fica em p90 252ms; quem estoura o prazo é o
+  primeiro push da sessão e o push depois de 15 min parado.
+- **Echo do grader voltou a medir.** A query que busca as falas seguintes do assistant aplicava
+  o limite antes de descartar fala sem texto; numa sessão de agente as primeiras são só chamada
+  de tool, o echo saía nulo e o self-tune ficava sem amostra pra propor qualquer coisa.
+- **Semanal no hook**: `self-tune -- --regrade-from=window` (regrada a janela de 30 dias com a
+  calibração de agora) e `bench:recall` (refaz o gate de citação, que vencia em 14 dias e caía
+  na cota p75/p25 sem ninguém ver).
+- **Saíram** `find_similar_chunks` e `find_related_plans` (zero chamada em três meses de log;
+  plano se busca com `search_memory({ scope: ['plan'] })`), as arestas `SIMILAR_TO` e o
+  `rebuild:similar` diário do hook. `npm run cleanup:graph` remove as arestas e os nós sem
+  aresta nenhuma (`Todo` fóssil, `Project` vazio).
+
 ## 0.5.0 (2026-11-18)
 
 - **Skill, erro de tool e correção como entidade.** Pareamento pedido -> resultado (`RESULT_OF`),
