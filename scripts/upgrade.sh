@@ -109,7 +109,12 @@ run_migration() { # id descrição comando...
   if "$@"; then echo "$id" >> "$MIGRATIONS"
   else echo "  ${id} falhou; rode npm run upgrade de novo."; MIGRATION_PENDING=1; fi
 }
-if migrated 0.5.0-fix-sessions && migrated 0.5.0-reparse; then
+# Toda migração nova entra aqui E num run_migration abaixo: é esta lista que
+# decide se precisa pegar o lock.
+ALL_MIGRATIONS="0.5.0-fix-sessions 0.5.0-reparse 0.6.0-session-actor 0.6.0-decision-repos 0.6.0-cleanup-graph"
+PENDING=0
+for m in $ALL_MIGRATIONS; do migrated "$m" || PENDING=1; done
+if [ "$PENDING" -eq 0 ]; then
   echo "  nada pendente."
 elif mkdir "$LOCK_DIR" 2>/dev/null; then
   echo $$ > "${LOCK_DIR}/pid"
@@ -120,6 +125,15 @@ elif mkdir "$LOCK_DIR" 2>/dev/null; then
   # 0.5.0: skill, erro de tool e correção nas conversas já ingeridas (sem re-embedar)
   run_migration 0.5.0-reparse "re-extrai skills, erros e correções (pode levar uns minutos)" \
     npm run ingest -- --source=conversations --reparse
+  # 0.6.0: sessão de agente agendado sai das métricas de uso, do perfil e do push
+  run_migration 0.6.0-session-actor "marca sessão de automação (Session.actor)" \
+    npm run build:entities -- --apply --step=session-actor
+  # 0.6.0: decisão destilada de sessão que não roda num repo (sem LLM)
+  run_migration 0.6.0-decision-repos "leva decisão de sessão sem repo pro repo a que se aplica" \
+    npm run fix:decision-repos -- --apply
+  # 0.6.0: arestas SIMILAR_TO (tool aposentada) e nós sem aresta nenhuma
+  run_migration 0.6.0-cleanup-graph "remove do grafo o que saiu de uso (pode levar uns minutos)" \
+    npm run cleanup:graph -- --apply
   rm -rf "$LOCK_DIR"; trap - EXIT
 else
   echo "  ingest do hook rodando agora; migração fica pra próxima. Rode npm run upgrade de novo em alguns minutos."

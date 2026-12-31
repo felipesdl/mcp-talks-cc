@@ -174,6 +174,7 @@ async function similarSessions(
   const proj = args.project ?? null;
   const r = await s.run(
     `UNWIND $ids AS id MATCH (se:Session { id: id }) WHERE coalesce(se.kind, 'implementation') = 'implementation'
+       AND coalesce(se.actor, 'human') = 'human'
        AND ($proj IS NULL OR se.projectPath = $proj OR se.projectPath ENDS WITH ('/' + $proj))
      RETURN se.id AS id ORDER BY se.startedAt DESC LIMIT toInteger($limit)`,
     { ids: [...ids], proj, limit },

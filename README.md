@@ -100,8 +100,8 @@ O wrapper:
 - roda com prioridade baixa de CPU e disco (`nice -n 19` + `ionice -c3` no Linux, `taskpolicy -b` no macOS), via re-exec único no começo do script; sem essas ferramentas roda normal. `MCP_TALKS_LOWPRI=0` desliga;
 - escreve `~/.cache/mcp-talks-cc/health.json` (`ok` / `docker-down` / `neo4j-down` / `failed`), que é o que o `session-primer.sh` lê pra injetar `[ALERTA mcp-talks-cc]` quando a memória está atrasada. Run que pula por lock de outro ingest não grava nada (o dono do lock grava). Como o health é do run anterior, o primer confere a porta Bolt e o lock na hora: com o Neo4j de pé ou ingest rodando, não alerta. Quando alerta, o Claude roda o próprio hook em background em vez de pedir pro user;
 - classificação de valor: chunk novo ganha `valueScore` (entrega x narração). Sem `value-model.json` (máquina nova, cache limpo) treina antes (`train:value --strict`, ~20s; não grava modelo que não separa);
-- com chunk novo: `build:entities` (Task, File, planos), `link:epics --no-llm` (vínculo task -> epic sem custo) e `rebuild:similar` (no máx 1x/20h);
-- `self-tune` (grada as buscas da sessão anterior, recalibra `confidence` e o gate);
+- com chunk novo: `build:entities` (Task, File, planos), `link:epics --no-llm` (vínculo task -> epic sem custo);
+- `self-tune` (grada as buscas da sessão anterior, recalibra `confidence` e o gate). 1x por semana regrada a janela de 30 dias (`--regrade-from=window`) e roda o `bench:recall`, que refaz o gate de citação a partir do gabarito;
 - com `MCP_TALKS_EPIC_LLM=1`: `link:epics` com Haiku (5 sessões por run); com `MCP_TALKS_DISTILL=1`: a distilação (ver [Distilação](#distilação)). Os dois soltam o lock do ingest antes;
 - append com timestamp em `~/.cache/mcp-talks-cc/ingest.log`.
 
@@ -134,12 +134,14 @@ npm run eval:candidates                   # candidatos pro gabarito de recall
 npm run bench:recall                      # recall@k/MRR/tokens contra o gabarito, publica o gate
 npm run bench:task-recall                 # invariante: buscar EDC-XXXX acha as sessões da task
 npm run bench:epic-cross                  # ponte entre repos: busca do repo A acha a irmã do repo B
+npm run report:push-latency -- [--bench=40]  # onde a latência do push vai: carga do modelo ou busca
+npm run fix:decision-repos -- [--apply]   # decisão de sessão sem repo vai pro repo a que se aplica
 npm run distill -- --limit=10             # destila sessões fechadas em nós Decision
 npm run link:epics -- [--apply] [--no-llm] [--limit=10]   # vínculo task -> epic (dry-run não chama o Haiku)
 npm run build:entities -- --apply         # Task, File, planos e task memory a partir do grafo
 npm run train:value -- --apply            # treina o classificador entrega x narração
 npm run classify:chunks -- --apply        # grava valueScore nos chunks
-npm run rebuild:similar                   # recalcula as arestas SIMILAR_TO
+npm run cleanup:graph -- [--apply]        # tira do grafo o que saiu de uso (o upgrade roda 1x)
 npm run upgrade                           # aplica o que uma versão nova precisa (idempotente)
 npm run upgrade:claude-md -- --dry-run    # diff do bloco do CLAUDE.md (--apply grava, com backup)
 ```
@@ -158,7 +160,6 @@ proposta diferente volta a cobrar accept, e um accept posterior limpa o registro
 | `search_memory(query, k?, scope?, project?, since?, diversity?, detail?)` | Busca híbrida em todo corpus. Saída **brief** por default (1 linha por hit, ~400 tokens com k=8); `detail: 'full'` traz os snippets. No máx 1 hit por sessão (`diversity >= 0.9` tira o teto). `scope` aceita `conversation\|plan\|task_memory\|decision` |
 | `expand_hits(ids, neighbors?)` | Texto completo dos hits escolhidos (id curto de 12 chars basta). É o 2º estágio da saída brief e o sinal de uso mais limpo pro grader |
 | `get_session_transcript(sessionId, limit?)` | Transcript completo de uma sessão. Retorna `found: false` se sessionId não existe |
-| `find_related_plans(query, k?)` | Restrita a `Plan` (~/.claude/plans/*.md) |
 | `find_decisions(query, taskId?, k?)` | Decisões/regras/gotchas destilados (nós `Decision`) + task memory. Com `taskId`: as da task **e as das tasks irmãs do mesmo epic** (metade das vagas, outro repo primeiro, marcadas `via irmã EDC-X`) |
 | `recall_task(taskKey)` | Índice estrutural da task, sem snippet (~300 tokens): repos e sessões, epic, irmãs por repo, contagem de decisões, planos e arquivos mais escritos. Primeiro passo quando aparece uma key |
 | `list_project_activity(project, since?)` | Estatísticas por projeto (Cypher puro, sem embed). Retorna `found: false` se project não existe |
@@ -180,6 +181,7 @@ Dois hooks síncronos (instalados pelo `install-hook.mjs`) mandam o contexto pro
 
 - `UserPromptSubmit` → `push-recall.sh prompt`: busca rápida (pool 200, top 3) no prompt; se um hit passa no gate (conf >= FORTE, margem acima do p75, não é narração, sessão ainda não citada), vira `[memória mcp-talks-cc] talvez relevante: id=... | gist`. Senão, nada (0 token).
 - `PostToolUse` (Read/Edit/Write) → `push-recall.sh file`: só Cypher, sem embedding. Quais tasks já alteraram aquele arquivo, a decisão destilada ligada a ele e, se a task da sessão tem epic, 1 regra de **outro repo** do mesmo epic que cite o assunto do arquivo (termos do nome/pasta no texto da regra).
+- Latência: ponteiro que passa do prazo do hook é descartado. Cada busca grava no query-log as fases em ms (`phases`: `load` = espera pela carga do modelo, `embed`, `recall`, `rank`, `expand`), e `npm run report:push-latency` separa estouro por modelo frio (server novo ou descarregado por ociosidade) de estouro da busca, com o corte por tempo desde o push anterior da sessão. `--bench=N` refaz os N prompts reais mais recentes agora, com o modelo quente, sem gravar no log.
 
 Dedup por sessão e teto de 8 ponteiros. Fail-open: sem server vivo, sem curl ou estourando ~850ms, sai vazio. `MCP_TALKS_DISABLE_PUSH=1` no server desliga o socket. Medido: ~120-470ms com o server quente.
 
@@ -190,6 +192,7 @@ Dedup por sessão e teto de 8 ponteiros. Fail-open: sem server vivo, sem curl ou
 - A chamada roda sem tools, sem MCP, sem settings de usuário (sem hooks) e sem persistir sessão, pra não virar transcript indexado nem disparar o SessionStart de novo (`MCP_TALKS_IN_DISTILL=1` é a segunda guarda).
 - O hook de ingest destila até `MCP_TALKS_DISTILL_PER_RUN` sessões por SessionStart (default 5, 0 desliga), em duas filas: as recentes (últimos 7 dias) e mais `MCP_TALKS_DISTILL_BACKLOG_PER_RUN` do backlog (default 3, da mais antiga pra mais nova, pra não mexer no que está em uso). Backfill de uma vez: `npm run distill -- --limit=N --oldest-first`. Custo medido: ~20-40s e ~10k tokens de Haiku por sessão.
 - Incremental por `Session.distillVersion`; subir `DISTILL_VERSION` reprocessa.
+- Sessão que não roda num repo (pasta de automação em `MCP_TALKS_AUTOMATION_DIRS`, ou a raiz do workspace) fala de vários. Nela o repo de cada item sai da evidência do próprio item: o que o modelo declarou (o prompt lista os repos conhecidos), os arquivos citados, o nome do repo no texto. Sem evidência única fica o da sessão. `Decision.repoBy` diz qual regra valeu e `originProject` guarda o cwd de origem. Pro que já estava destilado: `npm run fix:decision-repos` (dry-run; `--apply` grava, `--revert --apply` desfaz), sem chamar LLM.
 
 ## Epic como ponte entre repos
 
@@ -322,11 +325,10 @@ Resumo. A referência completa, com contagem ao vivo e Cypher de exemplo, é o r
 (Plan)-[:PLANNED_IN]->(Session)  (Plan|TaskMemoryDoc)-[:ABOUT_TASK]->(Task)
 (Task)-[:PART_OF]->(Task:Epic)  (Task:Epic)-[:RELATES]->(Task)             ← link:epics
 (Decision)-[:FROM_SESSION]->(Session)  (Decision)-[:ON_TASK]->(Task)  (Decision)-[:ABOUT]->(File)
-(Chunk)-[:SIMILAR_TO]->(Chunk)                                             ← rebuild:similar
 ```
 
 Vector index `chunks_embedding`: `Chunk.embedding` (1024d cosine). Fulltext `chunks_text` (BM25)
-sobre `Chunk.text`. `Todo` existe só como fóssil `:Orphan` (fonte dormente).
+sobre `Chunk.text`. `Todo` é fonte dormente: sem arquivo em `~/.claude/todos`, sem nó.
 
 ## Segurança
 

@@ -5,10 +5,8 @@ import { getEmbedder, setEmbedderIdleUnload } from '../embeddings/localEmbedder.
 import { closeDriver } from '../neo4j/driver.ts';
 import { registerSearchMemoryTool } from './tools/searchMemory.ts';
 import { registerGetSessionTranscriptTool } from './tools/getSessionTranscript.ts';
-import { registerFindRelatedPlansTool } from './tools/findRelatedPlans.ts';
 import { registerFindDecisionsTool } from './tools/findDecisions.ts';
 import { registerListProjectActivityTool } from './tools/listProjectActivity.ts';
-import { registerFindSimilarChunksTool } from './tools/findSimilarChunks.ts';
 import { registerExpandHitsTool } from './tools/expandHits.ts';
 import { registerRecallTaskTool } from './tools/recallTask.ts';
 import { registerMyFlowTool } from './tools/myFlow.ts';
@@ -31,10 +29,8 @@ const server = new McpServer({
 
 registerSearchMemoryTool(server);
 registerGetSessionTranscriptTool(server);
-registerFindRelatedPlansTool(server);
 registerFindDecisionsTool(server);
 registerListProjectActivityTool(server);
-registerFindSimilarChunksTool(server);
 registerExpandHitsTool(server);
 registerRecallTaskTool(server);
 registerMyFlowTool(server);

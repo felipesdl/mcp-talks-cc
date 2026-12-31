@@ -21,6 +21,16 @@ function intraOpThreads(): number | undefined {
 
 let _extractor: FeatureExtractionPipeline | null = null;
 let _loading: Promise<FeatureExtractionPipeline> | null = null;
+let _lastLoad: { endedAt: number; ms: number } | null = null;
+
+/**
+ * Última carga do modelo neste processo. Quem mede latência usa pra separar
+ * "esperei o modelo carregar" (server frio, ou descarregado por ociosidade)
+ * de "a inferência demorou".
+ */
+export function lastModelLoad(): { endedAt: number; ms: number } | null {
+  return _lastLoad;
+}
 
 /**
  * Descarga por ociosidade. Cada sessão do Claude Code tem o próprio MCP server,
@@ -95,7 +105,8 @@ export async function getEmbedder(): Promise<FeatureExtractionPipeline> {
       _loading = null;
       throw new EmbeddingError(`Failed to load embedding model ${config.embed.model}`, e);
     }
-    console.error(`[embed] model ready in ${Date.now() - t0}ms`);
+    _lastLoad = { endedAt: Date.now(), ms: Date.now() - t0 };
+    console.error(`[embed] model ready in ${_lastLoad.ms}ms`);
     return _extractor;
   })();
   return _loading;

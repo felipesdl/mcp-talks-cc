@@ -71,7 +71,7 @@ export async function readQueryLog(fromLine = 0): Promise<{ entries: QueryLogEnt
  * (workflowMetrics). Nunca derruba a tool.
  */
 export function logToolUse(
-  tool: 'recall_task' | 'find_decisions' | 'find_related_plans' | 'list_project_activity' | 'my_flow',
+  tool: 'recall_task' | 'find_decisions' | 'list_project_activity' | 'my_flow',
   caller: { sessionId: string | null; project: string | null },
   query: string | null,
   nResults: number,

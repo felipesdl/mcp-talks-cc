@@ -10,6 +10,30 @@ set -uo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# ── Desacopla da sessão que disparou ────────────────────────────────────────
+# O hook é async, mas continua filho da sessão: quando ela fecha, o Claude Code
+# manda SIGTERM pra árvore toda. Sessão curta (automação que abre, responde e
+# sai em segundos) matava o ingest no meio, várias vezes por dia. Aqui o script
+# se relança numa sessão de processo nova (setsid, via `detached` do node, que
+# o projeto já exige) e devolve o controle na hora.
+# `--wait` (ou MCP_TALKS_DETACH=0) roda em primeiro plano: é o modo de quem
+# quer esperar o fim e ler o exit code. Fail-open: sem node, roda como antes.
+WAIT=0
+for a in "$@"; do [ "$a" = "--wait" ] && WAIT=1; done
+if [ "$WAIT" -eq 0 ] && [ "${MCP_TALKS_DETACH:-1}" != "0" ] && [ -z "${_MCP_TALKS_DETACHED:-}" ] \
+  && command -v node >/dev/null 2>&1; then
+  export _MCP_TALKS_DETACHED=1
+  if node -e '
+    const { spawn } = require("node:child_process");
+    const child = spawn("bash", process.argv.slice(1), { detached: true, stdio: "ignore" });
+    child.on("error", () => process.exit(1));
+    if (!child.pid) process.exit(1);
+    child.unref();
+  ' "${BASH_SOURCE[0]}" "$@" 2>/dev/null; then
+    exit 0
+  fi
+fi
+
 # Prioridade baixa pra tudo que este hook roda (npm, node, onnx, claude -p herdam).
 # nice cede CPU pro que você está usando; ionice -c3 (Linux) ou taskpolicy -b
 # (macOS) fazem o mesmo com o disco. Re-exec único: o pid não muda, então o lock
@@ -37,13 +61,13 @@ LOG_DIR="${HOME}/.cache/mcp-talks-cc"
 LOG="${LOG_DIR}/ingest.log"
 HEALTH="${LOG_DIR}/health.json"
 LOCK_DIR="${LOG_DIR}/ingest.lock.d"
-SIMILAR_STAMP="${LOG_DIR}/last-similar.stamp"
 LOCK_STALE_SECS=3600      # lock mais velho que isso = processo morto
-SIMILAR_MIN_AGE_SECS=72000 # rebuild:similar no máx 1x/20h
 PRS_STAMP="${LOG_DIR}/last-prs.stamp"
 PRS_MIN_AGE_SECS=1800 # sync:prs no máx 1x/30min (gh + busca do GitHub)
 METRICS_STAMP="${LOG_DIR}/last-workflow-metrics.stamp"
 METRICS_MIN_AGE_SECS=604800 # snapshot de métricas de fluxo 1x/semana
+LEARN_STAMP="${LOG_DIR}/last-learning-weekly.stamp"
+LEARN_MIN_AGE_SECS=604800 # regrade da janela + bench:recall 1x/semana
 
 # Tudo que este hook roda é background: o localEmbedder limita as threads do
 # onnx a metade dos cores pra não travar a máquina a cada sessão aberta.
@@ -300,7 +324,10 @@ acquire_lock() {
 LOCK_HELD=0
 if acquire_lock; then
   LOCK_HELD=1
-  trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+  # INT/TERM saem de verdade: com o rm sozinho no trap, o bash limpava o lock e
+  # SEGUIA pro passo seguinte (classify, entidades...) depois de mandado parar.
+  trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
+  trap 'exit 143' INT TERM
 elif [ -d "$LOCK_DIR" ]; then
   # NÃO grava health: quem tem o lock grava o status final logo depois. Gravar
   # lock-held aqui virava [ALERTA] falso no primer da sessão seguinte (abrir
@@ -321,13 +348,26 @@ OUT="$(mktemp "${TMPDIR:-/tmp}/mcp-talks-ingest.XXXXXX")" || OUT="${LOG_DIR}/ing
 npm run ingest -- --source=all > "$OUT" 2>&1
 code=$?
 cat "$OUT" >> "$LOG"
-# soma de `chunks: N` de todas as sources pra decidir se vale rebuild:similar
+# soma de `chunks: N` de todas as sources: os passos abaixo só rodam com chunk novo
 new_chunks="$(sed -nE 's/.*chunks:[[:space:]]*([0-9]+).*/\1/p' "$OUT" | awk '{s+=$1} END {print s+0}')"
 # arquivo que sumiu (vanished) é esperado; failed é erro de leitura que não
 # derrubou o run mas precisa aparecer no health em vez de sumir em silêncio.
 read_failed="$(sed -nE 's/.*[^[:alpha:]]failed:[[:space:]]*([0-9]+).*/\1/p' "$OUT" | awk '{s+=$1} END {print s+0}')"
+# Morto por sinal não é falha do ingest: o checkpoint foi salvo e o próximo run
+# retoma. 130/137/143 são INT/KILL/TERM; o texto cobre o caso em que o runtime
+# do onnx aborta (134) na saída depois de o handler já ter salvo.
+interrupted=0
+case "$code" in 130 | 137 | 143) interrupted=1 ;; esac
+grep -q 'recebido, salvando checkpoint' "$OUT" 2>/dev/null && interrupted=1
 rm -f "$OUT"
 log "done (exit $code, chunks novos: ${new_chunks}, leituras falhas: ${read_failed})"
+
+if [ "$interrupted" -eq 1 ]; then
+  # Health fica como estava: `failed` aqui virava [ALERTA] no primer e a sessão
+  # seguinte re-rodava o ingest à toa. Atraso de verdade aparece pelo lastOkEpoch.
+  log "interrompido por sinal (exit $code): health mantido, o próximo run retoma do checkpoint"
+  exit 0
+fi
 
 if [ "$code" -eq 0 ]; then
   if [ "$read_failed" -gt 0 ]; then
@@ -414,25 +454,35 @@ if [ "$metrics_age" -gt "$METRICS_MIN_AGE_SECS" ]; then
   date '+%Y-%m-%dT%H:%M:%S%z' > "$METRICS_STAMP"
 fi
 
-# ── SIMILAR_TO: edges do find_similar_chunks só cobrem chunk já processado ───
-if [ "${new_chunks:-0}" -gt 0 ]; then
-  similar_age=$(( $(now_epoch) - $(mtime_of "$SIMILAR_STAMP") ))
-  if [ "$similar_age" -gt "$SIMILAR_MIN_AGE_SECS" ]; then
-    log "rebuild:similar start"
-    npm run rebuild:similar >> "$LOG" 2>&1
-    log "rebuild:similar done (exit $?)"
-    date '+%Y-%m-%dT%H:%M:%S%z' > "$SIMILAR_STAMP"
-  else
-    log "rebuild:similar pulado (rodou há ${similar_age}s)"
-  fi
-fi
-
 # ── Loop de aprendizado ─────────────────────────────────────────────────────
 # Roda DEPOIS do ingest pra gradar queries da sessão anterior com o transcript
 # já no grafo. Tem lock próprio; nunca falha o hook.
-log "self-tune start"
-npm run self-tune >> "$LOG" 2>&1
-log "self-tune done (exit $?)"
+#
+# 1x por semana o self-tune regrada a janela inteira e o bench:recall refaz o
+# gate de citação. Sem isso os dois apodrecem calados: grade gravada antes de a
+# calibração do echo fechar fica sem echo pra sempre (e o tuner não propõe
+# nada), e o gate do bench vence em 14 dias e o primer cai na cota p75/p25. O
+# carimbo só anda se os dois saíram com 0, pra tentar de novo na próxima sessão.
+learn_age=$(( $(now_epoch) - $(mtime_of "$LEARN_STAMP") ))
+if [ "$learn_age" -gt "$LEARN_MIN_AGE_SECS" ]; then
+  log "self-tune start (regrade semanal da janela)"
+  npm run self-tune -- --regrade-from=window >> "$LOG" 2>&1
+  learn_rc=$?
+  log "self-tune done (exit $learn_rc)"
+  # sem gabarito (instalação nova) não há o que medir: segue pela cota
+  if [ -s "${LOG_DIR}/recall-eval.jsonl" ]; then
+    log "bench:recall start (semanal)"
+    npm run bench:recall -- --label=weekly >> "$LOG" 2>&1
+    bench_rc=$?
+    log "bench:recall done (exit $bench_rc)"
+    [ "$bench_rc" -ne 0 ] && learn_rc=$bench_rc
+  fi
+  [ "$learn_rc" -eq 0 ] && date '+%Y-%m-%dT%H:%M:%S%z' > "$LEARN_STAMP"
+else
+  log "self-tune start"
+  npm run self-tune >> "$LOG" 2>&1
+  log "self-tune done (exit $?)"
+fi
 
 # ── Distilação: sessões fechadas viram nós Decision (src/distill/) ─────────
 # Depois do self-tune de propósito: cada sessão custa ~15-30s de claude -p, e
@@ -476,7 +526,8 @@ if [ $(( DO_DISTILL + DO_LINK )) -gt 0 ] && command -v claude >/dev/null 2>&1; t
     rm -rf "$DISTILL_LOCK" 2>/dev/null # distilação morta há 30min+
   fi
   if mkdir "$DISTILL_LOCK" 2>/dev/null; then
-    trap 'rm -rf "$DISTILL_LOCK" 2>/dev/null || true' EXIT INT TERM
+    trap 'rm -rf "$DISTILL_LOCK" 2>/dev/null || true' EXIT
+    trap 'exit 143' INT TERM
     # Antes do distill: chamada menor (~2k tokens, só trechos em volta de
     # "épico/parent"), e o vínculo é o que faz a regra cruzar repos.
     if [ "$DO_LINK" -eq 1 ]; then

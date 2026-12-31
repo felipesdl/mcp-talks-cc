@@ -12,6 +12,18 @@ export function dot(a: number[], b: number[]): number {
 const ECHO_WINDOW_MS = 30 * 60 * 1000;
 const MAX_ASSISTANT_MSGS = 6;
 
+/**
+ * Próximas falas do assistant COM texto. O filtro de texto tem que vir antes do
+ * LIMIT: evento do assistant que só chama tool não tem texto, e numa sessão de
+ * agente os primeiros depois de uma busca são quase todos assim. Com o LIMIT
+ * antes do filtro eles ocupavam as vagas e o echo saía nulo (medido: 168 de
+ * 170 grades sem echo eram isso), o que deixava o self-tune sem amostra.
+ */
+export const NEXT_ASSISTANT_TEXTS = `MATCH (sess:Session { id: $sid })-[:HAS_MESSAGE]->(m:Message)
+     WHERE m.role = 'assistant' AND m.timestamp > $ts AND m.timestamp <= $tsPlus
+       AND m.text IS NOT NULL AND trim(m.text) <> ''
+     RETURN m.text AS text ORDER BY m.timestamp ASC LIMIT ${MAX_ASSISTANT_MSGS}`;
+
 export interface EchoResult {
   echoRaw: number | null; // max cosine assistant×chunk; null se não computável
   perHit: Record<string, number>; // max cosine por chunk retornado
@@ -74,9 +86,7 @@ export async function computeEcho(
   // 2) próximas mensagens assistant (timestamps ISO: comparação lexical == cronológica)
   const tsPlus = new Date(new Date(entry.ts).getTime() + ECHO_WINDOW_MS).toISOString();
   const msgRes = await s.run(
-    `MATCH (sess:Session { id: $sid })-[:HAS_MESSAGE]->(m:Message)
-     WHERE m.role = 'assistant' AND m.timestamp > $ts AND m.timestamp <= $tsPlus
-     RETURN m.text AS text ORDER BY m.timestamp ASC LIMIT ${MAX_ASSISTANT_MSGS}`,
+    NEXT_ASSISTANT_TEXTS,
     { sid: sessionId, ts: entry.ts, tsPlus },
   );
   const texts = msgRes.records

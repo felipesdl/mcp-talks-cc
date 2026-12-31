@@ -1,7 +1,8 @@
-import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { join } from 'node:path';
 import { config } from '../config.ts';
+import { writeAtomic } from '../learning/fsUtil.ts';
 
 const FILE = join(config.paths.cacheDir, 'checkpoint.json');
 
@@ -12,19 +13,36 @@ let _state: CheckpointMap | null = null;
 
 async function load(): Promise<CheckpointMap> {
   if (_state) return _state;
+  let raw: string | null = null;
   try {
-    const raw = await readFile(FILE, 'utf8');
-    _state = JSON.parse(raw);
+    raw = await readFile(FILE, 'utf8');
   } catch {
+    // sem arquivo: primeiro run nesta máquina
+  }
+  if (raw === null) {
+    _state = {};
+    return _state;
+  }
+  try {
+    _state = JSON.parse(raw) as CheckpointMap;
+  } catch {
+    // Não dá pra recuperar, mas não pode passar em silêncio: checkpoint vazio
+    // significa reler todas as sessões, e isso tem que aparecer no ingest.log.
+    console.error(`[ingest] checkpoint ilegível (${raw.length} bytes), relendo tudo: ${FILE}`);
     _state = {};
   }
   return _state!;
 }
 
+/**
+ * Grava por tmp + rename, nunca em cima do arquivo. O handler de SIGTERM do
+ * ingest chama isto com o processo já morrendo: com `writeFile` direto, um
+ * abort entre o truncate e a escrita deixava o checkpoint com 0 bytes e o run
+ * seguinte relia todas as sessões.
+ */
 export async function save(): Promise<void> {
   if (!_state) return;
-  await mkdir(dirname(FILE), { recursive: true });
-  await writeFile(FILE, JSON.stringify(_state, null, 2));
+  await writeAtomic(FILE, JSON.stringify(_state, null, 2));
 }
 
 export type Fingerprint = { mtimeMs: number; sha256: string };

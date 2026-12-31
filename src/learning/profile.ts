@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import { LITERAL_TOKEN_RE, TERM_TOKEN_RE } from '../mcp/tools/searchMemory.ts';
 import { benchGate, suggestGate } from './confidenceGate.ts';
+import { isAutomationPath } from '../ingest/actor.ts';
 import type { Grade, Profile, QueryLogEntry, ScoreCalibration } from './types.ts';
 
 const STOPWORDS = new Set([
@@ -50,7 +51,9 @@ function median(values: number[]): number {
 function clusterProjects(entries: QueryLogEntry[]): string[][] {
   const pairCount = new Map<string, number>();
   for (const e of entries) {
-    const projects = [...new Set(e.hits.map((h) => h.project).filter((p): p is string => !!p))];
+    // Pasta de automação não é repo: o hit de lá vale na busca, mas não entra em
+    // "repos que andam juntos" (um bot que lê tudo colava todos os repos num cluster só).
+    const projects = [...new Set(e.hits.map((h) => h.project).filter((p): p is string => !!p && !isAutomationPath(p)))];
     for (let i = 0; i < projects.length; i++) {
       for (let j = i + 1; j < projects.length; j++) {
         const key = [projects[i], projects[j]].sort().join('|');
@@ -96,7 +99,7 @@ export function buildProfile(
     for (const hit of entry.hits) {
       totalHits++;
       const credit = (credits.get(hit.id) ?? 0) * grade.confidence;
-      if (hit.project) {
+      if (hit.project && !isAutomationPath(hit.project)) {
         const p = byProject.get(hit.project) ?? { sum: 0, n: 0 };
         p.sum += credit;
         p.n++;

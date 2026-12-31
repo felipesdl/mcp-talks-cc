@@ -47,11 +47,16 @@ export interface QueryLogEntry {
   refChunkIds?: string[];
   /** push com hit: false = o aviso não chegou no hook (prazo ou curl desistiu), então sem hit. */
   delivered?: boolean;
+  /** Onde o tempo da busca foi, em ms (search_memory e push). Ver SearchPhases. */
+  phases?: { load: number; embed: number; recall: number; rank: number; expand: number };
 }
 
 export const queryLogEntrySchema = z.object({
   v: z.literal(1),
   ts: z.string(),
+  // find_similar_chunks e find_related_plans saíram na 0.6.0. Os nomes ficam
+  // no enum: sem eles as linhas antigas do log falham no parse e somem do
+  // histórico (readQueryLog descarta linha inválida).
   tool: z.enum([
     'search_memory',
     'get_session_transcript',
@@ -93,6 +98,9 @@ export const queryLogEntrySchema = z.object({
   refChunkId: z.string().nullable().optional(),
   refChunkIds: z.array(z.string()).optional(),
   delivered: z.boolean().optional(),
+  phases: z
+    .object({ load: z.number(), embed: z.number(), recall: z.number(), rank: z.number(), expand: z.number() })
+    .optional(),
 });
 
 // ── grades.jsonl ─────────────────────────────────────────────────────────────

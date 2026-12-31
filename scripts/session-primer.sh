@@ -51,10 +51,12 @@ fi
 WARN=""
 # Comando que o Claude roda sozinho quando o alerta persiste. É o hook, não o
 # `npm run ingest` cru: ele sobe o runtime do Docker e o Neo4j, toma o lock
-# (não duplica com o run async desta sessão) e grava o health.
+# (não duplica com o run async desta sessão) e grava o health. `--wait` segura
+# o comando até o fim: sem ele o hook se desacopla e volta na hora, e quem
+# rodou não teria como saber se terminou.
 case "$PROJECT_HINT" in
-  "em "*) HOOK_CMD="bash ${PROJECT_HINT#em }/scripts/session-ingest.sh" ;;
-  *) HOOK_CMD="bash scripts/session-ingest.sh ${PROJECT_HINT}" ;;
+  "em "*) HOOK_CMD="bash ${PROJECT_HINT#em }/scripts/session-ingest.sh --wait" ;;
+  *) HOOK_CMD="bash scripts/session-ingest.sh --wait ${PROJECT_HINT}" ;;
 esac
 # Mesma checagem do session-ingest.sh (host e porta do NEO4J_URI), com
 # fallback pra distro sem nc.

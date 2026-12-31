@@ -81,7 +81,7 @@ try {
     let deleted = 0;
     for (let i = 0; i < doomed.length; i += DELETE_BATCH) {
       const batch = doomed.slice(i, i + DELETE_BATCH);
-      // DETACH: derruba HAS_CHUNK e as arestas SIMILAR_TO precomputadas.
+      // DETACH: derruba HAS_CHUNK junto.
       const r = await s.run(
         `UNWIND $ids AS id
          MATCH (c:Chunk { id: id })
@@ -92,9 +92,7 @@ try {
       deleted += Number(r.records[0]?.get('n') ?? 0);
       console.log(`[prune] ${deleted}/${total}`);
     }
-    console.log(
-      `\n[prune] done: ${deleted} apagados. SIMILAR_TO foi derrubada junto — rode: npm run rebuild:similar`,
-    );
+    console.log(`\n[prune] done: ${deleted} apagados.`);
   });
 } finally {
   await closeDriver();

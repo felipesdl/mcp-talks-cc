@@ -6,6 +6,7 @@ import { embed } from '../embeddings/localEmbedder.ts';
 import { stripWrappers } from '../ingest/quality.ts';
 import { redact } from '../ingest/redact.ts';
 import { runHeadless } from './headless.ts';
+import { isHubProject, knownRepos, pickDecisionRepo, reposOfFiles, type AttributionSource, type KnownRepo } from './attribution.ts';
 
 /**
  * Distilação: de uma sessão fechada, extrai decisões, regras, gotchas e achados curtos
@@ -44,6 +45,8 @@ export const itemSchema = z.object({
   scope: z.enum(['repo', 'cross']),
   files: z.array(z.string()).max(6),
   confidence: z.enum(['high', 'medium', 'low']),
+  /** Só em sessão hub (ver attribution.ts): repo a que o item se aplica. */
+  repo: z.string().max(80).nullish(),
 });
 export type DistillItem = z.infer<typeof itemSchema>;
 
@@ -61,6 +64,7 @@ const JSON_SCHEMA = {
           scope: { type: 'string', enum: ['repo', 'cross'] },
           files: { type: 'array', items: { type: 'string' }, maxItems: 6 },
           confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+          repo: { type: 'string' },
         },
         required: ['kind', 'text', 'scope', 'files', 'confidence'],
       },
@@ -81,6 +85,8 @@ NÃO extraia: narração de processo ("verifiquei X", "rodei os testes"), estado
 
 Cada text: pt-BR, no máximo 300 caracteres, AUTOCONTIDO (nomeia a entidade, o arquivo, a flag, o endpoint; nunca "isso", "o componente acima"). Sem travessão. Em "files", caminhos relativos ao repo que o item cita (vazio se nenhum). scope=cross quando vale além deste repo (regra de negócio, contrato de API entre front e back). confidence=low quando a conversa não fechou a decisão.
 
+"repo": só quando o cabeçalho traz "Repos conhecidos" (a conversa roda fora de um repo, por exemplo um agente de review ou a raiz do workspace). Aí, pra cada item, o nome EXATO de um repo dessa lista a que o item se aplica (o repo do PR revisado, do arquivo citado). Se o item não é de um repo só ou você não tem certeza, deixe vazio.
+
 Conversa sem nada durável: devolva items vazio. Melhor vazio que item fraco.`;
 
 export interface SessionInput {
@@ -90,6 +96,8 @@ export interface SessionInput {
   tasks: string[];
   lastAt: string;
   text: string;
+  /** Preenchido só em sessão hub: nomes que o modelo pode escolher em `repo`. */
+  knownRepos?: KnownRepo[];
 }
 
 /** Sessões fechadas, com entrega suficiente e ainda não destiladas nesta versão. */
@@ -182,13 +190,16 @@ export async function buildSessionInput(s: Session, sessionId: string): Promise<
     tasks: rec.get('tasks') as string[],
     lastAt: rec.get('lastAt') as string,
     text: redact(text),
+    ...(isHubProject(rec.get('project') as string | null) ? { knownRepos: await knownRepos(s) } : {}),
   };
 }
 
 /** Uma chamada headless. Lança em erro/timeout (o caller marca e segue). */
 export async function callClaude(input: SessionInput): Promise<DistillItem[]> {
   const header =
-    `Repo: ${input.projectPath ?? '-'} | branch: ${input.gitBranch ?? '-'} | tasks: ${input.tasks.join(', ') || '-'}\n\n`;
+    `Repo: ${input.projectPath ?? '-'} | branch: ${input.gitBranch ?? '-'} | tasks: ${input.tasks.join(', ') || '-'}\n` +
+    (input.knownRepos?.length ? `Repos conhecidos: ${input.knownRepos.map((r) => r.name).join(', ')}\n` : '') +
+    '\n';
   const out = (await runHeadless({
     system: SYSTEM_PROMPT,
     schema: JSON_SCHEMA,
@@ -212,23 +223,31 @@ function decisionId(sessionId: string, text: string): string {
 export async function writeDecisions(s: Session, input: SessionInput, items: DistillItem[]): Promise<number> {
   if (items.length > 0) {
     const vecs = await embed(items.map((i) => `[${i.kind}] ${i.text}`));
-    const keep: Array<{ item: DistillItem; vec: number[] }> = [];
+    const sessionRepo = input.projectPath?.split('/').filter(Boolean).pop() ?? null;
+    // Sessão hub: cada item vai pro repo a que se aplica (attribution.ts).
+    const hub = isHubProject(input.projectPath);
+    const repos = hub ? (input.knownRepos ?? (await knownRepos(s))) : [];
+    const keep: Array<{ item: DistillItem; vec: number[]; repo: string | null; project: string | null; by: AttributionSource | null }> = [];
     for (let i = 0; i < items.length; i++) {
+      const item = items[i]!;
       const vec = vecs[i]!;
+      const target = hub
+        ? pickDecisionRepo({ itemRepo: item.repo, fileRepos: await reposOfFiles(s, item.files), text: item.text, repos })
+        : null;
+      const project = target?.repo.path ?? input.projectPath;
       const dup = await s.run(
         `CALL db.index.vector.queryNodes('chunks_embedding', 20, $vec) YIELD node, score
          WHERE node.sourceKind = 'decision' AND score >= $min
            AND ($project IS NULL OR node.projectPath = $project)
          RETURN count(*) AS n`,
-        { vec, min: DUP_COSINE, project: input.projectPath },
+        { vec, min: DUP_COSINE, project },
       );
       const isDup = Number(dup.records[0]?.get('n') ?? 0) > 0;
       // duplicata dentro do próprio lote também conta
       const selfDup = keep.some((k) => k.vec.reduce((a, v, j) => a + v * vec[j]!, 0) >= DUP_COSINE);
-      if (!isDup && !selfDup) keep.push({ item: items[i]!, vec });
+      if (!isDup && !selfDup) keep.push({ item, vec, repo: target?.repo.name ?? sessionRepo, project, by: target?.by ?? null });
     }
-    const repo = input.projectPath?.split('/').filter(Boolean).pop() ?? null;
-    const rows = keep.map(({ item, vec }) => ({
+    const rows = keep.map(({ item, vec, repo, project, by }) => ({
       id: decisionId(input.sessionId, item.text),
       kind: item.kind,
       text: item.text,
@@ -236,6 +255,11 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
       confidence: item.confidence,
       files: item.files,
       embedding: vec,
+      repo,
+      project,
+      // de onde veio, quando o repo não é o da sessão (rastreio e desfazer)
+      origin: by ? input.projectPath : null,
+      by,
     }));
     if (rows.length > 0) {
       await s.run(
@@ -243,13 +267,14 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
          MATCH (se:Session { id: $sid })
          MERGE (d:Decision { id: r.id })
          SET d.text = r.text, d.kind = r.kind, d.scope = r.scope, d.confidence = r.confidence,
-             d.files = r.files, d.repo = $repo, d.projectPath = $project, d.sessionId = $sid,
+             d.files = r.files, d.repo = r.repo, d.projectPath = r.project, d.sessionId = $sid,
+             d.originProject = r.origin, d.repoBy = r.by,
              d.taskKeys = $tasks, d.createdAt = $at, d.status = 'active',
              d.model = $model, d.version = $v
          MERGE (d)-[:FROM_SESSION]->(se)
          MERGE (c:Chunk { id: r.id })
          SET c.text = '[' + r.kind + '] ' + r.text, c.ordinal = 0, c.sourceKind = 'decision',
-             c.projectPath = $project, c.sessionId = $sid, c.timestamp = $at, c.role = null,
+             c.projectPath = r.project, c.sessionId = $sid, c.timestamp = $at, c.role = null,
              c.valueScore = 1.0, c.embedding = r.embedding
          MERGE (d)-[:HAS_CHUNK]->(c)
          WITH d, r
@@ -257,13 +282,11 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
          FOREACH (_ IN CASE WHEN t IS NULL THEN [] ELSE [1] END | MERGE (d)-[:ON_TASK]->(t))
          WITH d, r
          UNWIND (CASE WHEN size(r.files) = 0 THEN [null] ELSE r.files END) AS fp
-         OPTIONAL MATCH (f:File { repo: $repo }) WHERE fp IS NOT NULL AND (f.path = fp OR f.path ENDS WITH ('/' + fp))
+         OPTIONAL MATCH (f:File { repo: r.repo }) WHERE fp IS NOT NULL AND (f.path = fp OR f.path ENDS WITH ('/' + fp))
          FOREACH (_ IN CASE WHEN f IS NULL THEN [] ELSE [1] END | MERGE (d)-[:ABOUT]->(f))`,
         {
           rows,
           sid: input.sessionId,
-          repo,
-          project: input.projectPath,
           tasks: input.tasks,
           at: input.lastAt,
           model: DISTILL_MODEL,
