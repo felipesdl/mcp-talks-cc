@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { Session } from 'neo4j-driver';
 import { withSession } from '../../neo4j/driver.ts';
-import { embed } from '../../embeddings/localEmbedder.ts';
+import { embed, lastModelLoad } from '../../embeddings/localEmbedder.ts';
 import { toToolError } from '../../domain/errors.ts';
 import {
   getTuning,
@@ -409,6 +409,21 @@ export interface SearchResult {
   poolVecMedian: number | null;
   poolSize: number;
   calibrated: boolean;
+  /** Onde o tempo da busca foi (ms). Ausente quando a busca saiu vazia cedo. */
+  phases?: SearchPhases;
+}
+
+/**
+ * `load` é a espera pelo modelo de embedding (processo frio ou descarregado
+ * por ociosidade), separada de `embed` (inferência). `recall` é o estágio A,
+ * `rank` vai dos finalistas ao MMR, `expand` busca vizinhos e pai dos k finais.
+ */
+export interface SearchPhases {
+  load: number;
+  embed: number;
+  recall: number;
+  rank: number;
+  expand: number;
 }
 
 export async function searchMemory(args: {
@@ -469,8 +484,14 @@ export async function searchMemory(args: {
 
   const empty: SearchResult = { hits: [], poolVecMedian: null, poolSize: 0, calibrated: false };
 
+  const tStart = Date.now();
   const [qvec] = await embed([args.query.trim()]);
   if (!qvec) return empty;
+  const tEmbedded = Date.now();
+  // a carga pode ter começado antes desta busca (preload em voo): conta só o
+  // que esta chamada esperou
+  const loaded = lastModelLoad();
+  const loadMs = loaded && loaded.endedAt >= tStart ? Math.min(loaded.ms, tEmbedded - tStart) : 0;
 
   return withSession(async (s) => {
     // (1) Estágio A — pool largo de recall, SEM embedding nem texto.
@@ -680,6 +701,7 @@ export async function searchMemory(args: {
       pool = await stageA(RECALL_POOL_MAX);
     }
     if (pool.length === 0) return empty;
+    const tRecalled = Date.now();
 
     // fundo da query: mediana de vec do pool de RECALL (não do top-k), pra o
     // caller ver o quão alto o piso de similaridade está naquela busca. É a
@@ -785,6 +807,8 @@ export async function searchMemory(args: {
         (c.meta.sessionId && queryTaskSessions.has(c.meta.sessionId) ? QUERY_TASK_BOOST : 1),
     );
 
+    const tRanked = Date.now();
+
     // (5) Context expansion + parent lookup (só dos k finais)
     const ids = picked.map((p) => p.id);
     const ctxRes = await s.run(
@@ -853,6 +877,13 @@ export async function searchMemory(args: {
       // poolVecMedian reportado.
       poolSize: pool.length,
       calibrated: calibration?.ready === true,
+      phases: {
+        load: loadMs,
+        embed: tEmbedded - tStart - loadMs,
+        recall: tRecalled - tEmbedded,
+        rank: tRanked - tRecalled,
+        expand: Date.now() - tRanked,
+      },
     };
   });
 }
@@ -918,7 +949,7 @@ export function registerSearchMemoryTool(server: McpServer): void {
     async (args) => {
       try {
         const t0 = Date.now();
-        const { hits, poolVecMedian, poolSize, calibrated } = await searchMemory(args);
+        const { hits, poolVecMedian, poolSize, calibrated, phases } = await searchMemory(args);
         const caller = resolveCallerSession();
         void logQuery({
           v: 1,
@@ -937,6 +968,7 @@ export function registerSearchMemoryTool(server: McpServer): void {
           topScore: hits.length > 0 ? Math.max(...hits.map((h) => h.score)) : null,
           scores: hits.map((h) => h.score),
           latencyMs: Date.now() - t0,
+          ...(phases ? { phases } : {}),
           // piso da query: o self-tune calibra a CDF de margens a partir disto
           poolVecMedian,
           hits: hits.map((h) => ({

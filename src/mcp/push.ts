@@ -145,6 +145,7 @@ export async function pushForPrompt(args: {
   // Só o que o log usa: o settle pode viver até a resposta fechar, e não deve
   // segurar o resultado inteiro da busca nem o prompt.
   const poolVecMedian = r.poolVecMedian;
+  const phases = r.phases;
   const logged = query.slice(0, 300);
   const log = (hit: typeof pick | undefined, delivered: boolean | undefined): void => {
     void logQuery({
@@ -164,6 +165,7 @@ export async function pushForPrompt(args: {
       topScore: hit?.score ?? null,
       scores: hit ? [hit.score] : [],
       latencyMs,
+      ...(phases ? { phases } : {}),
       poolVecMedian,
       hits: hit
         ? [{ id: hit.id, sessionId: hit.sessionId, source: hit.source, project: hit.project, vecScore: hit.vec_score, bm25Score: hit.bm25_score }]

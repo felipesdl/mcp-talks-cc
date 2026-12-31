@@ -47,6 +47,8 @@ export interface QueryLogEntry {
   refChunkIds?: string[];
   /** push com hit: false = o aviso não chegou no hook (prazo ou curl desistiu), então sem hit. */
   delivered?: boolean;
+  /** Onde o tempo da busca foi, em ms (search_memory e push). Ver SearchPhases. */
+  phases?: { load: number; embed: number; recall: number; rank: number; expand: number };
 }
 
 export const queryLogEntrySchema = z.object({
@@ -93,6 +95,9 @@ export const queryLogEntrySchema = z.object({
   refChunkId: z.string().nullable().optional(),
   refChunkIds: z.array(z.string()).optional(),
   delivered: z.boolean().optional(),
+  phases: z
+    .object({ load: z.number(), embed: z.number(), recall: z.number(), rank: z.number(), expand: z.number() })
+    .optional(),
 });
 
 // ── grades.jsonl ─────────────────────────────────────────────────────────────

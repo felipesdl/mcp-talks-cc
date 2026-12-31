@@ -134,6 +134,8 @@ npm run eval:candidates                   # candidatos pro gabarito de recall
 npm run bench:recall                      # recall@k/MRR/tokens contra o gabarito, publica o gate
 npm run bench:task-recall                 # invariante: buscar EDC-XXXX acha as sessões da task
 npm run bench:epic-cross                  # ponte entre repos: busca do repo A acha a irmã do repo B
+npm run report:push-latency -- [--bench=40]  # onde a latência do push vai: carga do modelo ou busca
+npm run fix:decision-repos -- [--apply]   # decisão de sessão sem repo vai pro repo a que se aplica
 npm run distill -- --limit=10             # destila sessões fechadas em nós Decision
 npm run link:epics -- [--apply] [--no-llm] [--limit=10]   # vínculo task -> epic (dry-run não chama o Haiku)
 npm run build:entities -- --apply         # Task, File, planos e task memory a partir do grafo
@@ -180,6 +182,7 @@ Dois hooks síncronos (instalados pelo `install-hook.mjs`) mandam o contexto pro
 
 - `UserPromptSubmit` → `push-recall.sh prompt`: busca rápida (pool 200, top 3) no prompt; se um hit passa no gate (conf >= FORTE, margem acima do p75, não é narração, sessão ainda não citada), vira `[memória mcp-talks-cc] talvez relevante: id=... | gist`. Senão, nada (0 token).
 - `PostToolUse` (Read/Edit/Write) → `push-recall.sh file`: só Cypher, sem embedding. Quais tasks já alteraram aquele arquivo, a decisão destilada ligada a ele e, se a task da sessão tem epic, 1 regra de **outro repo** do mesmo epic que cite o assunto do arquivo (termos do nome/pasta no texto da regra).
+- Latência: ponteiro que passa do prazo do hook é descartado. Cada busca grava no query-log as fases em ms (`phases`: `load` = espera pela carga do modelo, `embed`, `recall`, `rank`, `expand`), e `npm run report:push-latency` separa estouro por modelo frio (server novo ou descarregado por ociosidade) de estouro da busca, com o corte por tempo desde o push anterior da sessão. `--bench=N` refaz os N prompts reais mais recentes agora, com o modelo quente, sem gravar no log.
 
 Dedup por sessão e teto de 8 ponteiros. Fail-open: sem server vivo, sem curl ou estourando ~850ms, sai vazio. `MCP_TALKS_DISABLE_PUSH=1` no server desliga o socket. Medido: ~120-470ms com o server quente.
 

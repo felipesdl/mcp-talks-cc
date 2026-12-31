@@ -22,7 +22,7 @@ import { pushForFile, pushForPrompt, type PushResult } from './push.ts';
 
 export const SOCK_DIR = join(learningPaths.cacheDir, 'sock');
 /** Abaixo do timeout do curl no hook (1s): responde vazio antes de o hook desistir. */
-const BUDGET_MS = 850;
+export const BUDGET_MS = 850;
 /** Folga entre o prazo do server e o --max-time do curl (escrita + leitura do curl). */
 const CLIENT_MARGIN_MS = 120;
 
