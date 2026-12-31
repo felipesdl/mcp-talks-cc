@@ -190,6 +190,7 @@ Dedup por sessão e teto de 8 ponteiros. Fail-open: sem server vivo, sem curl ou
 - A chamada roda sem tools, sem MCP, sem settings de usuário (sem hooks) e sem persistir sessão, pra não virar transcript indexado nem disparar o SessionStart de novo (`MCP_TALKS_IN_DISTILL=1` é a segunda guarda).
 - O hook de ingest destila até `MCP_TALKS_DISTILL_PER_RUN` sessões por SessionStart (default 5, 0 desliga), em duas filas: as recentes (últimos 7 dias) e mais `MCP_TALKS_DISTILL_BACKLOG_PER_RUN` do backlog (default 3, da mais antiga pra mais nova, pra não mexer no que está em uso). Backfill de uma vez: `npm run distill -- --limit=N --oldest-first`. Custo medido: ~20-40s e ~10k tokens de Haiku por sessão.
 - Incremental por `Session.distillVersion`; subir `DISTILL_VERSION` reprocessa.
+- Sessão que não roda num repo (pasta de automação em `MCP_TALKS_AUTOMATION_DIRS`, ou a raiz do workspace) fala de vários. Nela o repo de cada item sai da evidência do próprio item: o que o modelo declarou (o prompt lista os repos conhecidos), os arquivos citados, o nome do repo no texto. Sem evidência única fica o da sessão. `Decision.repoBy` diz qual regra valeu e `originProject` guarda o cwd de origem. Pro que já estava destilado: `npm run fix:decision-repos` (dry-run; `--apply` grava, `--revert --apply` desfaz), sem chamar LLM.
 
 ## Epic como ponte entre repos
 

@@ -49,7 +49,7 @@ await withSession(async (s) => {
       const items = await callClaude(input);
       if (DRY) {
         console.log(`\n# ${id} ${input.projectPath ?? ''} ${input.tasks.join(',')} (${input.text.length} chars, ${Date.now() - t0}ms)`);
-        for (const i of items) console.log(`- [${i.kind}/${i.scope}/${i.confidence}] ${i.text}${i.files.length ? ` {${i.files.join(', ')}}` : ''}`);
+        for (const i of items) console.log(`- [${i.kind}/${i.scope}/${i.confidence}${i.repo ? ` -> ${i.repo}` : ''}] ${i.text}${i.files.length ? ` {${i.files.join(', ')}}` : ''}`);
         continue;
       }
       const n = await writeDecisions(s, input, items);
