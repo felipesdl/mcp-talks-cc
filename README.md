@@ -187,11 +187,14 @@ Dedup por sessão e teto de 8 ponteiros. Fail-open: sem server vivo, sem curl ou
 
 ## Distilação
 
-`npm run distill -- [--limit=10] [--session=<id>] [--dry-run]`: de cada sessão fechada (sem atividade há 2h, com 3+ falas de entrega), o `claude -p` headless com Haiku extrai até 6 itens `decision`/`rule`/`gotcha` de ≤300 chars, autocontidos. Viram nó `Decision` (ligado a `Session`, `Task` e `File`) + Chunk `sourceKind: 'decision'` no mesmo índice, com boost fixo de 1.25.
+`npm run distill -- [--limit=10] [--session=<id> [--segments=N]] [--dry-run] [--pending]`: de cada sessão fechada (sem atividade há 2h, com 3+ falas de entrega), o `claude -p` headless com Haiku extrai até 6 itens `decision`/`rule`/`gotcha` de ≤300 chars, autocontidos. Viram nó `Decision` (ligado a `Session`, `Task` e `File`) + Chunk `sourceKind: 'decision'` no mesmo índice, com boost fixo de 1.25.
 
+- **Por trecho.** Cada chamada lê um trecho de até 24 mil caracteres a partir do cursor `Session.distilledUpTo`. Sessão maior que isso volta pra fila e anda um trecho por rodada, até o fim; sessão que cresce depois de destilada (a mesma conversa aberta por dias, épico inteiro) ganha trecho novo quando fecha de novo. Antes só os primeiros 24 mil caracteres eram lidos, uma vez. `--limit` é o teto de chamadas da rodada; `--segments=N` com `--session` anda N trechos de uma vez; `--pending` só conta a fila, sem chamar o modelo.
+- **Quem é relido**: `MCP_TALKS_DISTILL_SEGMENTS=human` (padrão; sessão de automação é lida uma vez só, como antes), `all` ou `off` (comportamento antigo). `MCP_TALKS_DISTILL_SEGMENT_DAYS` (padrão 90) é a janela: sessão já destilada e parada há mais tempo não volta, pra o histórico inteiro não virar fila de uma vez. Sessão nunca destilada entra sempre.
+- **Task por item.** Numa conversa que passa por várias tasks, o modelo diz de qual task é cada item e só essa ganha o vínculo (`ON_TASK`, `taskKeys`). A key só vale se é uma task da sessão ou aparece no trecho lido; sem isso, o item fica com todas as tasks da sessão, como antes.
 - A chamada roda sem tools, sem MCP, sem settings de usuário (sem hooks) e sem persistir sessão, pra não virar transcript indexado nem disparar o SessionStart de novo (`MCP_TALKS_IN_DISTILL=1` é a segunda guarda).
-- O hook de ingest destila até `MCP_TALKS_DISTILL_PER_RUN` sessões por SessionStart (default 5, 0 desliga), em duas filas: as recentes (últimos 7 dias) e mais `MCP_TALKS_DISTILL_BACKLOG_PER_RUN` do backlog (default 3, da mais antiga pra mais nova, pra não mexer no que está em uso). Backfill de uma vez: `npm run distill -- --limit=N --oldest-first`. Custo medido: ~20-40s e ~10k tokens de Haiku por sessão.
-- Incremental por `Session.distillVersion`; subir `DISTILL_VERSION` reprocessa.
+- O hook de ingest faz até `MCP_TALKS_DISTILL_PER_RUN` chamadas por SessionStart (default 5, 0 desliga), em duas filas: as recentes (últimos 7 dias) e mais `MCP_TALKS_DISTILL_BACKLOG_PER_RUN` do backlog (default 3, da mais antiga pra mais nova, pra não mexer no que está em uso). Backfill de uma vez: `npm run distill -- --limit=N --oldest-first`. Custo medido: ~20-60s e ~10k tokens de Haiku por chamada (um trecho).
+- Incremental por `Session.distillVersion` e pelo cursor `distilledUpTo` (`distillSegments` conta os trechos lidos); subir `DISTILL_VERSION` reprocessa do começo. Sessão destilada antes do cursor existir ganha o cursor no fim do que a primeira leitura cobriu, sem chamar o modelo.
 - Sessão que não roda num repo (pasta de automação em `MCP_TALKS_AUTOMATION_DIRS`, ou a raiz do workspace) fala de vários. Nela o repo de cada item sai da evidência do próprio item: o que o modelo declarou (o prompt lista os repos conhecidos), os arquivos citados, o nome do repo no texto. Sem evidência única fica o da sessão. `Decision.repoBy` diz qual regra valeu e `originProject` guarda o cwd de origem. Pro que já estava destilado: `npm run fix:decision-repos` (dry-run; `--apply` grava, `--revert --apply` desfaz), sem chamar LLM.
 
 ## Epic como ponte entre repos
@@ -349,7 +352,7 @@ Quem pesa na máquina, em ordem de impacto:
 |---|---|---|---|
 | Ingest do hook (`session-ingest.sh`) | a cada SessionStart, termina sozinho | ~1,8GB com o modelo carregado | threads do onnx, durante o embedding |
 | MCP server (1 por sessão aberta) | a sessão toda | com o modelo carregado: ~0,4-0,7GB de RSS no Linux, ~1,3GB de footprint no macOS (conta o comprimido/swap); leve enquanto ocioso | só nas buscas |
-| Distilação (opt-in) | a cada SessionStart, depois do ingest | uma chamada `claude -p` por sessão | baixa, mas gasta tokens |
+| Distilação (opt-in) | a cada SessionStart, depois do ingest | uma chamada `claude -p` por trecho de sessão | baixa, mas gasta tokens |
 
 O MCP server carrega o bge-m3 sob demanda. Os hooks de push falam com o primeiro server vivo, então só ele fica com o modelo na RAM; as outras sessões ficam leves até alguém chamar `search_memory` nelas. A 1ª busca de uma sessão fria leva alguns segundos.
 
@@ -361,7 +364,9 @@ O MCP server carrega o bge-m3 sob demanda. Os hooks de push falam com o primeiro
 | `MCP_TALKS_LOWPRI=0` | desliga nice/ionice/taskpolicy no hook de ingest (vale no `.env` ou no ambiente) | ligado |
 | `MCP_TALKS_DISTILL=0\|1` | distilação automática (gasta tokens) | desligado |
 | `MCP_TALKS_EPIC_LLM=1` | vínculo task -> epic com Haiku no hook (~2k tokens por sessão que cita epic; sem a linha, segue a distilação) | segue `MCP_TALKS_DISTILL` |
-| `MCP_TALKS_DISTILL_PER_RUN`, `MCP_TALKS_DISTILL_BACKLOG_PER_RUN` | sessões recentes e de backlog destiladas por SessionStart | 5 e 3 |
+| `MCP_TALKS_DISTILL_PER_RUN`, `MCP_TALKS_DISTILL_BACKLOG_PER_RUN` | chamadas de distilação por SessionStart: recentes e backlog (um trecho de sessão por chamada) | 5 e 3 |
+| `MCP_TALKS_DISTILL_SEGMENTS=human\|all\|off` | quem tem a conversa relida por trecho depois de crescer | `human` |
+| `MCP_TALKS_DISTILL_SEGMENT_DAYS=N` | janela de releitura de sessão já destilada | 90 |
 | `MCP_TALKS_DISABLE_PUSH=1` | desliga o socket de push (e os ponteiros automáticos) | desligado |
 
 Perfil sugerido pra máquina com pouca RAM ou muitas sessões abertas (ex.: 12 cores, ~14GB):

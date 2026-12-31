@@ -45,11 +45,16 @@ const SCHEMA_DOC = `# mcp-talks-cc — Neo4j schema
 - Project { path, name, lastIndexed }                  — one per repo (worktrees collapse into the repo)
 - Session { id, projectPath, startedAt, endedAt,
             messageCount, gitBranch, version,
-            worktree, worktreeName, kind, actor }      — one per session (main JSONL + subagents);
+            worktree, worktreeName, kind, actor,
+            distilledAt, distilledUpTo,
+            distillSegments, distillCount }           — one per session (main JSONL + subagents);
                                                         kind = implementation | research (no file write, no PR);
                                                         actor = human | automation (cwd under an automation dir
                                                         or first prompt is a scheduler trigger): automation is
                                                         indexed and searchable, but left out of usage/workflow metrics
+                                                        distilledUpTo = cursor of the distillation (timestamp of
+                                                        the last message read); a session longer than one segment,
+                                                        or that grew afterwards, is read on in later runs
 - Message { uuid, sessionId, role, timestamp,
             parentUuid, text, slash, sidechain,
             correction, correctionSignals,

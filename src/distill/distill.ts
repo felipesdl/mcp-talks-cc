@@ -6,6 +6,8 @@ import { embed } from '../embeddings/localEmbedder.ts';
 import { stripWrappers } from '../ingest/quality.ts';
 import { redact } from '../ingest/redact.ts';
 import { runHeadless } from './headless.ts';
+import { buildSegment, type SegmentMessage } from './segment.ts';
+import { taskKeysFromText } from '../ingest/entities.ts';
 import { isHubProject, knownRepos, pickDecisionRepo, reposOfFiles, type AttributionSource, type KnownRepo } from './attribution.ts';
 
 /**
@@ -34,7 +36,22 @@ export const DISTILL_MODEL = process.env.DISTILL_MODEL ?? 'claude-haiku-4-5-2025
 const CLOSED_AFTER_MS = 2 * 3600 * 1000;
 /** Mínimo de mensagens de entrega pra valer a chamada. */
 const MIN_DELIVERIES = 3;
-const MAX_INPUT_CHARS = 24_000;
+/**
+ * Quem ganha trecho além do primeiro (ver segment.ts): `human` (padrão) só
+ * sessão de pessoa, `all` também as de automação, `off` volta ao passe único.
+ * Sessão de agente agendado cresce o dia todo; reler cada crescimento dela
+ * multiplicaria as chamadas sem o dono ter pedido.
+ */
+export type SegmentMode = 'human' | 'all' | 'off';
+export function segmentMode(): SegmentMode {
+  const v = (process.env.MCP_TALKS_DISTILL_SEGMENTS ?? 'human').toLowerCase();
+  return v === 'all' || v === 'off' ? v : 'human';
+}
+/** Só relê sessão com atividade nesta janela: o acervo antigo não entra na fila. */
+export function segmentSinceDays(): number {
+  const n = Number(process.env.MCP_TALKS_DISTILL_SEGMENT_DAYS ?? 90);
+  return Number.isFinite(n) && n >= 0 ? n : 90;
+}
 /** Acima disto contra Decision existente do mesmo repo, é a mesma regra. */
 const DUP_COSINE = 0.93;
 const CALL_TIMEOUT_MS = 120_000;
@@ -47,6 +64,8 @@ export const itemSchema = z.object({
   confidence: z.enum(['high', 'medium', 'low']),
   /** Só em sessão hub (ver attribution.ts): repo a que o item se aplica. */
   repo: z.string().max(80).nullish(),
+  /** Key da task a que o item se refere, quando a conversa cobre mais de uma. */
+  task: z.string().max(24).nullish(),
 });
 export type DistillItem = z.infer<typeof itemSchema>;
 
@@ -65,6 +84,7 @@ const JSON_SCHEMA = {
           files: { type: 'array', items: { type: 'string' }, maxItems: 6 },
           confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
           repo: { type: 'string' },
+          task: { type: 'string' },
         },
         required: ['kind', 'text', 'scope', 'files', 'confidence'],
       },
@@ -87,6 +107,10 @@ Cada text: pt-BR, no máximo 300 caracteres, AUTOCONTIDO (nomeia a entidade, o a
 
 "repo": só quando o cabeçalho traz "Repos conhecidos" (a conversa roda fora de um repo, por exemplo um agente de review ou a raiz do workspace). Aí, pra cada item, o nome EXATO de um repo dessa lista a que o item se aplica (o repo do PR revisado, do arquivo citado). Se o item não é de um repo só ou você não tem certeza, deixe vazio.
 
+"task": quando a conversa cobre mais de uma task (o cabeçalho lista várias, ou é um review de vários PRs), a key EXATA (ex.: ABC-1234) da task a que o item se refere, se o trecho deixa claro. Item que vale pra todas, ou sem certeza: deixe vazio.
+
+Quando o cabeçalho diz que é um trecho de continuação, a conversa é longa e os trechos anteriores já foram destilados: extraia só o que este trecho traz de novo.
+
 Conversa sem nada durável: devolva items vazio. Melhor vazio que item fraco.`;
 
 export interface SessionInput {
@@ -98,9 +122,19 @@ export interface SessionInput {
   text: string;
   /** Preenchido só em sessão hub: nomes que o modelo pode escolher em `repo`. */
   knownRepos?: KnownRepo[];
+  /** 1 = começo da sessão; 2+ = continuação a partir do cursor. */
+  segment: number;
+  /** Até onde este trecho leu (vira o cursor `distilledUpTo`). */
+  upTo: string | null;
+  /** Sobrou conversa depois deste trecho. */
+  more: boolean;
 }
 
-/** Sessões fechadas, com entrega suficiente e ainda não destiladas nesta versão. */
+/**
+ * Sessões com trecho pendente: nunca destiladas, ou (conforme segmentMode) já
+ * destiladas com entrega nova depois do cursor. Fechadas há 2h nos dois casos.
+ * Cada id devolvido vale uma chamada: sessão grande anda um trecho por rodada.
+ */
 export async function pendingSessions(
   s: Session,
   limit: number,
@@ -109,88 +143,127 @@ export async function pendingSessions(
 ): Promise<string[]> {
   const closedBefore = new Date(Date.now() - CLOSED_AFTER_MS).toISOString();
   const since = recentDays === null ? '' : new Date(Date.now() - recentDays * 86_400_000).toISOString();
+  const mode = segmentMode();
+  const rereadSince = new Date(Date.now() - segmentSinceDays() * 86_400_000).toISOString();
   const r = await s.run(
     `MATCH (se:Session)
      WHERE coalesce(se.distillVersion, 0) < $v
+        OR (se.distilledUpTo IS NOT NULL AND $mode <> 'off'
+            AND ($mode = 'all' OR coalesce(se.actor, 'human') = 'human'))
      MATCH (se)-[:HAS_MESSAGE]->(m:Message)
      WITH se, max(m.timestamp) AS lastAt
      WHERE lastAt < $closedBefore AND lastAt >= $since
+       AND (coalesce(se.distillVersion, 0) < $v OR (lastAt > se.distilledUpTo AND lastAt >= $rereadSince))
      CALL {
        WITH se
-       MATCH (se)-[:HAS_MESSAGE]->(:Message { role: 'assistant' })-[:HAS_CHUNK]->(c:Chunk)
+       MATCH (se)-[:HAS_MESSAGE]->(dm:Message { role: 'assistant' })-[:HAS_CHUNK]->(c:Chunk)
        WHERE c.valueScore >= 0.5
+         AND (coalesce(se.distillVersion, 0) < $v OR dm.timestamp > se.distilledUpTo)
        RETURN count(DISTINCT c) AS deliveries
      }
      WITH se, lastAt, deliveries WHERE deliveries >= $minDel
      RETURN se.id AS id ORDER BY lastAt ${oldestFirst ? 'ASC' : 'DESC'} LIMIT toInteger($limit)`,
-    { v: DISTILL_VERSION, closedBefore, since, minDel: MIN_DELIVERIES, limit },
+    { v: DISTILL_VERSION, closedBefore, since, minDel: MIN_DELIVERIES, limit, mode, rereadSince },
   );
   return r.records.map((rec) => rec.get('id') as string);
 }
 
+const DELIVERY_MESSAGES = `MATCH (se:Session { id: $id })-[:HAS_MESSAGE]->(m:Message)
+     WHERE m.text IS NOT NULL AND ($after IS NULL OR m.timestamp > $after) AND (
+       (m.role = 'user' AND NOT EXISTS { MATCH (m)-[:INVOKED]->() })
+       OR (m.role = 'assistant' AND EXISTS {
+             MATCH (m)-[:HAS_CHUNK]->(c:Chunk) WHERE c.valueScore >= 0.5 }))
+     RETURN m.role AS role, m.text AS text, m.timestamp AS ts ORDER BY m.timestamp`;
+
 /**
- * Monta a entrada: pedidos do humano (restrições moram ali), falas de entrega
- * do assistant e planos ligados à sessão, com teto de tamanho. Narração
- * (valueScore < 0.5) fica de fora: é justamente o que não se quer destilar.
+ * Sessão destilada antes de existir cursor: o passe único leu o começo, então
+ * o cursor é onde aquele primeiro trecho terminaria. Sem LLM. Roda uma vez (o
+ * CLI chama antes de montar a fila) e depois não acha mais nada.
  */
-export async function buildSessionInput(s: Session, sessionId: string): Promise<SessionInput | null> {
+export async function backfillCursors(s: Session): Promise<number> {
+  const r = await s.run(
+    `MATCH (se:Session) WHERE se.distillVersion IS NOT NULL AND se.distilledUpTo IS NULL
+     RETURN se.id AS id, se.distilledAt AS at`,
+  );
+  let n = 0;
+  for (const rec of r.records) {
+    const id = rec.get('id') as string;
+    const seg = await segmentOf(s, id, null);
+    // sem mensagem nenhuma: o instante da destilação serve de cursor
+    await s.run(
+      `MATCH (se:Session { id: $id })
+       SET se.distilledUpTo = $upTo, se.distillSegments = coalesce(se.distillSegments, 1)`,
+      { id, upTo: seg.upTo ?? (rec.get('at') as string | null) ?? new Date().toISOString() },
+    );
+    n++;
+  }
+  return n;
+}
+
+async function segmentOf(s: Session, sessionId: string, after: string | null): Promise<ReturnType<typeof buildSegment>> {
+  const msgs = await s.run(DELIVERY_MESSAGES, { id: sessionId, after });
+  const head: string[] = [];
+  if (after === null) {
+    const plans = await s.run(
+      `MATCH (pl:Plan)-[:PLANNED_IN]->(:Session { id: $id })
+       MATCH (pl)-[:HAS_CHUNK]->(c:Chunk)
+       WITH pl, c ORDER BY c.ordinal
+       WITH pl, reduce(t = '', x IN collect(c.text) | t + x) AS body
+       RETURN pl.path AS path, substring(body, 0, 4000) AS body LIMIT 2`,
+      { id: sessionId },
+    );
+    for (const p of plans.records) head.push(`## PLANO ${p.get('path')}\n${stripWrappers(p.get('body') as string)}`);
+  }
+  const list: SegmentMessage[] = msgs.records.map((m) => ({
+    role: m.get('role') as string,
+    text: m.get('text') as string,
+    ts: m.get('ts') as string,
+  }));
+  return buildSegment(list, head, stripWrappers);
+}
+
+/**
+ * Monta a entrada do próximo trecho: pedidos do humano (restrições moram ali),
+ * falas de entrega do assistant e, no primeiro trecho, os planos ligados à
+ * sessão. Narração (valueScore < 0.5) fica de fora: é justamente o que não se
+ * quer destilar. `input` nulo = trecho sem texto que valha a chamada; o `upTo`
+ * vem mesmo assim, pro cursor andar e a sessão sair da fila.
+ */
+export async function buildSessionInput(
+  s: Session,
+  sessionId: string,
+): Promise<{ input: SessionInput | null; upTo: string | null }> {
   const meta = await s.run(
     `MATCH (se:Session { id: $id })
      OPTIONAL MATCH (se)-[:ON_TASK]->(t:Task)
      WITH se, collect(DISTINCT t.key) AS tasks
      OPTIONAL MATCH (se)-[:HAS_MESSAGE]->(m:Message)
-     RETURN se.projectPath AS project, se.gitBranch AS branch, tasks, max(m.timestamp) AS lastAt`,
+     RETURN se.projectPath AS project, se.gitBranch AS branch, tasks, max(m.timestamp) AS lastAt,
+            se.distilledUpTo AS cursor, coalesce(se.distillSegments, 0) AS segments,
+            coalesce(se.distillVersion, 0) AS version`,
     { id: sessionId },
   );
   const rec = meta.records[0];
-  if (!rec) return null;
-
-  const msgs = await s.run(
-    `MATCH (se:Session { id: $id })-[:HAS_MESSAGE]->(m:Message)
-     WHERE m.text IS NOT NULL AND (
-       (m.role = 'user' AND NOT EXISTS { MATCH (m)-[:INVOKED]->() })
-       OR (m.role = 'assistant' AND EXISTS {
-             MATCH (m)-[:HAS_CHUNK]->(c:Chunk) WHERE c.valueScore >= 0.5 }))
-     RETURN m.role AS role, m.text AS text ORDER BY m.timestamp`,
-    { id: sessionId },
-  );
-  const plans = await s.run(
-    `MATCH (pl:Plan)-[:PLANNED_IN]->(:Session { id: $id })
-     MATCH (pl)-[:HAS_CHUNK]->(c:Chunk)
-     WITH pl, c ORDER BY c.ordinal
-     WITH pl, reduce(t = '', x IN collect(c.text) | t + x) AS body
-     RETURN pl.path AS path, substring(body, 0, 4000) AS body LIMIT 2`,
-    { id: sessionId },
-  );
-
-  const parts: string[] = [];
-  for (const p of plans.records) parts.push(`## PLANO ${p.get('path')}\n${stripWrappers(p.get('body') as string)}`);
-  let humans = 0;
-  for (const m of msgs.records) {
-    const role = m.get('role') as string;
-    const t = stripWrappers(m.get('text') as string);
-    if (t.length < 20) continue;
-    if (role === 'user') {
-      if (++humans > 15) continue;
-      parts.push(`## USER\n${t.slice(0, 600)}`);
-    } else {
-      parts.push(`## ASSISTANT\n${t.slice(0, 1500)}`);
-    }
-  }
-  let text = '';
-  for (const p of parts) {
-    if (text.length + p.length > MAX_INPUT_CHARS) break;
-    text += p + '\n\n';
-  }
-  if (text.length < 400) return null;
+  if (!rec) return { input: null, upTo: null };
+  // versão antiga (ou nunca destilada) recomeça do início
+  const fresh = Number(rec.get('version')) < DISTILL_VERSION;
+  const after = fresh ? null : ((rec.get('cursor') as string | null) ?? null);
+  const seg = await segmentOf(s, sessionId, after);
+  if (seg.text.length < 400) return { input: null, upTo: seg.upTo };
   return {
-    sessionId,
-    projectPath: rec.get('project'),
-    gitBranch: rec.get('branch'),
-    tasks: rec.get('tasks') as string[],
-    lastAt: rec.get('lastAt') as string,
-    text: redact(text),
-    ...(isHubProject(rec.get('project') as string | null) ? { knownRepos: await knownRepos(s) } : {}),
+    upTo: seg.upTo,
+    input: {
+      sessionId,
+      projectPath: rec.get('project'),
+      gitBranch: rec.get('branch'),
+      tasks: rec.get('tasks') as string[],
+      lastAt: rec.get('lastAt') as string,
+      text: redact(seg.text),
+      segment: fresh ? 1 : Number(rec.get('segments')) + 1,
+      upTo: seg.upTo,
+      more: seg.more,
+      ...(isHubProject(rec.get('project') as string | null) ? { knownRepos: await knownRepos(s) } : {}),
+    },
   };
 }
 
@@ -199,6 +272,7 @@ export async function callClaude(input: SessionInput): Promise<DistillItem[]> {
   const header =
     `Repo: ${input.projectPath ?? '-'} | branch: ${input.gitBranch ?? '-'} | tasks: ${input.tasks.join(', ') || '-'}\n` +
     (input.knownRepos?.length ? `Repos conhecidos: ${input.knownRepos.map((r) => r.name).join(', ')}\n` : '') +
+    (input.segment > 1 ? `Trecho ${input.segment} da mesma conversa (continuação; os anteriores já foram destilados)\n` : '') +
     '\n';
   const out = (await runHeadless({
     system: SYSTEM_PROMPT,
@@ -213,6 +287,18 @@ export async function callClaude(input: SessionInput): Promise<DistillItem[]> {
     .filter((r): r is { success: true; data: DistillItem } => r.success)
     .map((r) => ({ ...r.data, text: r.data.text.replace(/\s*—\s*/g, ', ').slice(0, 300) }))
     .filter((i) => i.confidence !== 'low');
+}
+
+/**
+ * Tasks de um item: a que o modelo apontou, se ela é da sessão ou aparece no
+ * trecho (key inventada não cria vínculo); senão todas as da sessão. Sessão de
+ * épico cobre várias tasks, e sessão de review nenhuma: sem isto a decisão de
+ * uma filha ia pra todas, e o achado de um review pra task nenhuma.
+ */
+export function itemTasks(itemTask: string | null | undefined, sessionTasks: readonly string[], text: string): string[] {
+  const key = itemTask ? taskKeysFromText(itemTask)[0] : undefined;
+  if (key && (sessionTasks.includes(key) || taskKeysFromText(text).includes(key))) return [key];
+  return [...sessionTasks];
 }
 
 function decisionId(sessionId: string, text: string): string {
@@ -260,6 +346,7 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
       // de onde veio, quando o repo não é o da sessão (rastreio e desfazer)
       origin: by ? input.projectPath : null,
       by,
+      tasks: itemTasks(item.task, input.tasks, input.text),
     }));
     if (rows.length > 0) {
       await s.run(
@@ -269,7 +356,7 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
          SET d.text = r.text, d.kind = r.kind, d.scope = r.scope, d.confidence = r.confidence,
              d.files = r.files, d.repo = r.repo, d.projectPath = r.project, d.sessionId = $sid,
              d.originProject = r.origin, d.repoBy = r.by,
-             d.taskKeys = $tasks, d.createdAt = $at, d.status = 'active',
+             d.taskKeys = r.tasks, d.createdAt = $at, d.status = 'active',
              d.model = $model, d.version = $v
          MERGE (d)-[:FROM_SESSION]->(se)
          MERGE (c:Chunk { id: r.id })
@@ -278,7 +365,7 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
              c.valueScore = 1.0, c.embedding = r.embedding
          MERGE (d)-[:HAS_CHUNK]->(c)
          WITH d, r
-         OPTIONAL MATCH (t:Task) WHERE t.key IN $tasks
+         OPTIONAL MATCH (t:Task) WHERE t.key IN r.tasks
          FOREACH (_ IN CASE WHEN t IS NULL THEN [] ELSE [1] END | MERGE (d)-[:ON_TASK]->(t))
          WITH d, r
          UNWIND (CASE WHEN size(r.files) = 0 THEN [null] ELSE r.files END) AS fp
@@ -287,24 +374,37 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
         {
           rows,
           sid: input.sessionId,
-          tasks: input.tasks,
-          at: input.lastAt,
+          // fim do trecho, não da sessão: é quando aquilo foi decidido
+          at: input.upTo ?? input.lastAt,
           model: DISTILL_MODEL,
           v: DISTILL_VERSION,
         },
       );
     }
-    await markDistilled(s, input.sessionId, rows.length);
+    await markDistilled(s, input.sessionId, rows.length, { upTo: input.upTo });
     return rows.length;
   }
-  await markDistilled(s, input.sessionId, 0);
+  await markDistilled(s, input.sessionId, 0, { upTo: input.upTo });
   return 0;
 }
 
-export async function markDistilled(s: Session, sessionId: string, n: number, error?: string): Promise<void> {
+/**
+ * Fecha um trecho: avança o cursor e soma no contador. Erro de chamada também
+ * avança (com `distillError`), senão o mesmo trecho seria tentado em todo
+ * SessionStart. Sem `upTo` (sessão sem mensagem) o cursor fica onde estava.
+ */
+export async function markDistilled(
+  s: Session,
+  sessionId: string,
+  n: number,
+  opts: { error?: string; upTo?: string | null } = {},
+): Promise<void> {
   await s.run(
     `MATCH (se:Session { id: $id })
-     SET se.distillVersion = $v, se.distilledAt = $now, se.distillCount = $n, se.distillError = $err`,
-    { id: sessionId, v: DISTILL_VERSION, now: new Date().toISOString(), n, err: error ?? null },
+     SET se.distillCount = CASE WHEN coalesce(se.distillVersion, 0) < $v THEN $n ELSE coalesce(se.distillCount, 0) + $n END,
+         se.distillSegments = CASE WHEN coalesce(se.distillVersion, 0) < $v THEN 1 ELSE coalesce(se.distillSegments, 0) + 1 END,
+         se.distilledUpTo = coalesce($upTo, se.distilledUpTo, $now),
+         se.distillVersion = $v, se.distilledAt = $now, se.distillError = $err`,
+    { id: sessionId, v: DISTILL_VERSION, now: new Date().toISOString(), n, err: opts.error ?? null, upTo: opts.upTo ?? null },
   );
 }

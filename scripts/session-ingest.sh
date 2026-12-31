@@ -487,9 +487,11 @@ else
 fi
 
 # ── Distilação: sessões fechadas viram nós Decision (src/distill/) ─────────
-# Depois do self-tune de propósito: cada sessão custa ~15-30s de claude -p, e
-# o primer desta rodada não pode esperar por isso (a próxima já pega). Teto
-# baixo por run, em duas filas:
+# Depois do self-tune de propósito: cada chamada custa ~20-60s de claude -p, e
+# o primer desta rodada não pode esperar por isso (a próxima já pega). Uma
+# chamada lê UM trecho de sessão (24 mil caracteres a partir do cursor): sessão
+# grande ou que cresceu volta pra fila na rodada seguinte. Teto baixo por run,
+# em duas filas:
 #   1. recentes (últimos 7 dias), até DISTILL_N: o que está em uso fica em dia;
 #   2. backlog, até DISTILL_BACKLOG_N, da MAIS ANTIGA pra mais nova: o
 #      histórico vai sendo destilado sem mexer no que é recente.
