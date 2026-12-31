@@ -85,12 +85,14 @@ const SCHEMA_DOC = `# mcp-talks-cc — Neo4j schema
 - Decision { id, kind, text, scope, repo,
              projectPath, taskKeys, confidence,
              status, createdAt,
-             originProject, repoBy }                   — regra/decisão/gotcha destilado (distill).
+             originProject, repoBy, taskBy }           — regra/decisão/gotcha destilado (distill).
                                                         repo = a que repo o item se aplica. Em sessão
                                                         que não roda num repo (pasta de automação,
                                                         raiz do workspace) sai da evidência do item:
                                                         repoBy = model | files | text | session-links
                                                         e originProject guarda o cwd da sessão
+                                                        taskBy = text | pr | session quando a task
+                                                        veio da evidência da conversa (sessão sem task)
 - File { key, repo, path, ext, sessionCount, idf }    — arquivo tocado, do input do ToolCall
 - TaskMemoryDoc { path, taskId, kind, projectPath,
                   lastModified }                       — task folder doc: <TASKS_HOME>/<id>/**.md

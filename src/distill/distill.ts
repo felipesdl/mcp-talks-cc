@@ -9,6 +9,7 @@ import { runHeadless } from './headless.ts';
 import { buildSegment, type SegmentMessage } from './segment.ts';
 import { taskKeysFromText } from '../ingest/entities.ts';
 import { isHubProject, knownRepos, pickDecisionRepo, reposOfFiles, type AttributionSource, type KnownRepo } from './attribution.ts';
+import { pickDecisionTask, sessionTaskEvidence, type TaskEvidence } from './taskEvidence.ts';
 
 /**
  * Distilação: de uma sessão fechada, extrai decisões, regras, gotchas e achados curtos
@@ -297,8 +298,14 @@ export async function callClaude(input: SessionInput): Promise<DistillItem[]> {
  */
 export function itemTasks(itemTask: string | null | undefined, sessionTasks: readonly string[], text: string): string[] {
   const key = itemTask ? taskKeysFromText(itemTask)[0] : undefined;
-  if (key && (sessionTasks.includes(key) || taskKeysFromText(text).includes(key))) return [key];
+  if (key && (sessionTasks.includes(key) || citesKey(text, key))) return [key];
   return [...sessionTasks];
+}
+
+/** A key aparece no texto? Direto, sem o teto de keys por chunk do taskKeysFromText (trecho cita várias). */
+function citesKey(text: string, key: string): boolean {
+  const [prefix, num] = key.split('-');
+  return new RegExp(`\\b${prefix}-0*${num}\\b`).test(text);
 }
 
 function decisionId(sessionId: string, text: string): string {
@@ -347,7 +354,21 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
       origin: by ? input.projectPath : null,
       by,
       tasks: itemTasks(item.task, input.tasks, input.text),
+      taskBy: null as TaskEvidence | null,
     }));
+    // Sessão sem task (bot de review, raiz do workspace): o que o modelo não
+    // apontou sai da evidência da conversa, a mesma regra do fix:decision-tasks.
+    const orphans = rows.filter((r) => r.tasks.length === 0);
+    if (orphans.length > 0) {
+      const ev = await sessionTaskEvidence(s, input.sessionId);
+      for (const r of orphans) {
+        const pick = pickDecisionTask({ text: r.text, prTask: ev.prTask, sessionTask: ev.sessionTask });
+        if (pick) {
+          r.tasks = [pick.key];
+          r.taskBy = pick.by;
+        }
+      }
+    }
     if (rows.length > 0) {
       await s.run(
         `UNWIND $rows AS r
@@ -356,7 +377,7 @@ export async function writeDecisions(s: Session, input: SessionInput, items: Dis
          SET d.text = r.text, d.kind = r.kind, d.scope = r.scope, d.confidence = r.confidence,
              d.files = r.files, d.repo = r.repo, d.projectPath = r.project, d.sessionId = $sid,
              d.originProject = r.origin, d.repoBy = r.by,
-             d.taskKeys = r.tasks, d.createdAt = $at, d.status = 'active',
+             d.taskKeys = r.tasks, d.taskBy = r.taskBy, d.createdAt = $at, d.status = 'active',
              d.model = $model, d.version = $v
          MERGE (d)-[:FROM_SESSION]->(se)
          MERGE (c:Chunk { id: r.id })

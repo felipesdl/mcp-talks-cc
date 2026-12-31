@@ -136,6 +136,7 @@ npm run bench:task-recall                 # invariante: buscar EDC-XXXX acha as 
 npm run bench:epic-cross                  # ponte entre repos: busca do repo A acha a irmã do repo B
 npm run report:push-latency -- [--bench=40]  # onde a latência do push vai: carga do modelo ou busca
 npm run fix:decision-repos -- [--apply]   # decisão de sessão sem repo vai pro repo a que se aplica
+npm run fix:decision-tasks -- [--apply]   # decisão de sessão sem task ganha a task (key ou PR no texto)
 npm run distill -- --limit=10             # destila sessões fechadas em nós Decision
 npm run link:epics -- [--apply] [--no-llm] [--limit=10]   # vínculo task -> epic (dry-run não chama o Haiku)
 npm run build:entities -- --apply         # Task, File, planos e task memory a partir do grafo
@@ -196,6 +197,7 @@ Dedup por sessão e teto de 8 ponteiros. Fail-open: sem server vivo, sem curl ou
 - O hook de ingest faz até `MCP_TALKS_DISTILL_PER_RUN` chamadas por SessionStart (default 5, 0 desliga), em duas filas: as recentes (últimos 7 dias) e mais `MCP_TALKS_DISTILL_BACKLOG_PER_RUN` do backlog (default 3, da mais antiga pra mais nova, pra não mexer no que está em uso). Backfill de uma vez: `npm run distill -- --limit=N --oldest-first`. Custo medido: ~20-60s e ~10k tokens de Haiku por chamada (um trecho).
 - Incremental por `Session.distillVersion` e pelo cursor `distilledUpTo` (`distillSegments` conta os trechos lidos); subir `DISTILL_VERSION` reprocessa do começo. Sessão destilada antes do cursor existir ganha o cursor no fim do que a primeira leitura cobriu, sem chamar o modelo.
 - Sessão que não roda num repo (pasta de automação em `MCP_TALKS_AUTOMATION_DIRS`, ou a raiz do workspace) fala de vários. Nela o repo de cada item sai da evidência do próprio item: o que o modelo declarou (o prompt lista os repos conhecidos), os arquivos citados, o nome do repo no texto. Sem evidência única fica o da sessão. `Decision.repoBy` diz qual regra valeu e `originProject` guarda o cwd de origem. Pro que já estava destilado: `npm run fix:decision-repos` (dry-run; `--apply` grava, `--revert --apply` desfaz), sem chamar LLM.
+- Sessão sem branch nem pasta de task (bot de review, conversa na raiz do workspace) não tem task, então a decisão dela ficava solta e `find_decisions` por task não achava. Quando o modelo não aponta a task do item, ela sai da evidência da conversa, nesta ordem: a decisão cita uma key só; cita um PR só, e a conversa liga esse PR a uma task (linha com um PR e uma key, tipo o título do PR); a conversa inteira fala de uma task só (em 2+ trechos) e de no máximo um PR. Sem evidência única não liga nada: thread que revisa vários PRs não diz de qual é a decisão. `Decision.taskBy` guarda a regra (`text`, `pr`, `session`). Só a decisão ganha o vínculo; a sessão do bot não entra como trabalho na task. Pro que já estava destilado: `npm run fix:decision-tasks` (dry-run; `--apply` grava, `--revert --apply` desfaz), sem chamar LLM.
 
 ## Epic como ponte entre repos
 
